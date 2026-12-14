@@ -1,7 +1,7 @@
 {
   "name": "@starxer/sshtk",
-  "version": "0.6.1",
-  "description": "Cross-platform stdio MCP server for persistent SSH connections and bounded background jobs",
+  "version": "0.7.0",
+  "description": "Cross-platform stdio MCP server for persistent SSH connections, shared host notes and bounded background jobs",
   "author": "Starxer",
   "homepage": "https://github.com/Starxer/sshtk#readme",
   "repository": {
@@ -31,7 +31,10 @@
   },
   "files": [
     "src/config.js",
+    "src/host-memory.js",
     "src/manager.js",
+    "src/notes-store.js",
+    "src/notes-worker.js",
     "src/server.js",
     "src/ssh.js",
     "src/ssh-config.js",

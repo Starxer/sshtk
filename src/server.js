@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
-import { localConfig } from './config.js';
+import { localConfig, notesDirectory } from './config.js';
 import { randomUUID } from 'node:crypto';
 import Ajv from 'ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -21,8 +21,19 @@ async function main() {
     console.log(
       ['--version', '-v'].includes(args[0])
         ? version
-        : 'sshtk — SSH2 MCP server (stdio)\nUsage: sshtk [--config /absolute/path.json | --help | --version]\nSet SSHTK_MCP_CONFIG or --config for JSON settings.\nApproved aliases: SSHTK_MCP_HOSTS=alias1,alias2 or config.hosts\nOptional: SSHTK_MCP_SSH_CONFIG=/absolute/path/to/config',
+        : 'sshtk — SSH2 MCP server (stdio)\nUsage: sshtk [--config /absolute/path.json | --help | --version]\nSet SSHTK_MCP_CONFIG or --config for JSON settings.\nApproved aliases: SSHTK_MCP_HOSTS=alias1,alias2 or config.hosts\nOptional: SSHTK_MCP_SSH_CONFIG=/absolute/path/to/config\nOffline recovery (stop all clients first): sshtk notes restore SNAPSHOT.db --confirm [--config /absolute/path.json]',
     );
+    return;
+  }
+  if (args[0] === 'notes') {
+    if (args[1] !== 'restore' || !args[2] || args[3] !== '--confirm' ||
+        !(args.length === 4 || (args.length === 6 && args[4] === '--config')))
+      throw new Error('Stop all clients first. Expected notes restore SNAPSHOT.db --confirm [--config /absolute/path.json]');
+    const file = args[5] ?? process.env.SSHTK_MCP_CONFIG;
+    const dir = notesDirectory(file !== undefined ? localConfig(process.env, file) : {});
+    if (!dir) throw new Error('Host memory disabled');
+    const { restoreNotes } = await import('./notes-store.js');
+    console.log(JSON.stringify(restoreNotes(dir, args[2])));
     return;
   }
   if (args.length && (args.length !== 2 || args[0] !== '--config'))
@@ -93,6 +104,7 @@ async function main() {
           'maxCommandBytes',
           'requiredBytes',
           'connectionId',
+          'current',
         ]) {
           if (error[key] !== undefined) result[key] = error[key];
         }

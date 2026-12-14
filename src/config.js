@@ -1,5 +1,14 @@
 import { readFileSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+
+export function notesDirectory(config) {
+  const { hostMemory = true, notesDir = join(homedir(), '.sshtk') } = config;
+  if (typeof hostMemory !== 'boolean') throw new Error('hostMemory must be boolean');
+  if (typeof notesDir !== 'string' || !isAbsolute(notesDir) || notesDir.includes('\0'))
+    throw new Error('notesDir must be an absolute path');
+  return hostMemory ? resolve(notesDir) : null;
+}
 
 const MiB = 1024 * 1024;
 // [default, minimum, maximum]. These values apply per server process.
@@ -41,7 +50,7 @@ export function localConfig(env, file = env.SSHTK_MCP_CONFIG) {
     if (!config || typeof config !== 'object' || Array.isArray(config))
       throw new Error('MCP config must be an object');
     for (const key of Object.keys(config)) {
-      if (!Object.hasOwn(ranges, key) && !['hosts', 'sshConfigPath'].includes(key))
+      if (!Object.hasOwn(ranges, key) && !['hosts', 'sshConfigPath', 'hostMemory', 'notesDir'].includes(key))
         throw new Error(`Unknown MCP config option: ${key}`);
     }
   }
@@ -58,5 +67,7 @@ export function localConfig(env, file = env.SSHTK_MCP_CONFIG) {
   const sshConfigPath = env.SSHTK_MCP_SSH_CONFIG || config.sshConfigPath;
   if (sshConfigPath !== undefined && (typeof sshConfigPath !== 'string' || !isAbsolute(sshConfigPath)))
     throw new Error('SSHTK_MCP_SSH_CONFIG or sshConfigPath must be an absolute path');
-  return { ...limits(config), allowed: new Set(hosts), sshConfigPath };
+  notesDirectory(config); // Validate before starting the MCP transport.
+  return { ...limits(config), allowed: new Set(hosts), sshConfigPath,
+    hostMemory: config.hostMemory, notesDir: config.notesDir };
 }

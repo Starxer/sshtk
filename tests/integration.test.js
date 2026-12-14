@@ -756,6 +756,10 @@ test(
       assert.equal(next.connectionId, first.connectionId);
       assert.equal(next.generation, first.generation);
       const connectionId = first.connectionId;
+      await ok(a.call('ssh_connections', { action: 'annotate', connectionId, note: '已完成检查' }));
+      const recalled = await ok(a.call('ssh_connections', { action: 'list' }));
+      assert.equal(recalled.connections.find(c => c.connectionId === connectionId).note, '已完成检查');
+      assert.equal(recalled.jobs.find(j => j.jobId === first.jobId).description, '验证本地 SSH 工具调用');
       const invalid = await a.call('ssh_connections', { action: 'reconnect', host: 'viajump', connectionId });
       assert.equal(invalid.isError, true);
       const afterInvalid = await ok(a.call('ssh_exec', { connectionId, command: 'true' }));

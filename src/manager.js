@@ -99,6 +99,17 @@ export function prepareCommand(args, maxCommandBytes = limits({}).maxCommandByte
   return { remote, commandBytes, transport: 'stdin', input: args.command };
 }
 
+function jobDescription(value) {
+  if (typeof value !== 'string') return {};
+  const points = [];
+  for (const point of value) {
+    if (points.length === 256)
+      return { description: points.join(''), descriptionTruncated: true };
+    points.push(point);
+  }
+  return { description: value };
+}
+
 function wait(ms, signal) {
   signal?.throwIfAborted();
   return new Promise((res, rej) => {
@@ -198,6 +209,7 @@ export class SshManager {
       connectionId: c.id,
       ownerSessionId: c.owner,
       host: c.target.host,
+      ...(c.note && { note: c.note }),
       status: c.status,
       generation: c.generation,
       activeJobs: c.active,
@@ -216,6 +228,12 @@ export class SshManager {
     if (!c || c.owner !== owner || c.status === 'closed')
       throw new Error('Connection not found in this Session');
     return c;
+  }
+  annotateConnection(owner, connectionId, note) {
+    const c = this.owned(owner, connectionId);
+    if (c.closing) throw new Error('Connection is closing');
+    c.note = note || undefined;
+    return this.view(c);
   }
   async connect(owner, args, signal) {
     this.assertOwner(owner);
@@ -240,6 +258,7 @@ export class SshManager {
           owner,
           key,
           target,
+          note: args.note || undefined,
           status: 'disconnected',
           generation: 0,
           active: 0,
@@ -441,6 +460,7 @@ export class SshManager {
         .map((j) => ({
           jobId: j.id,
           connectionId: j.c.id,
+          ...j.summary,
           generation: j.generation,
           status: j.status,
           retainedBytes: { stdout: j.stdoutBytes, stderr: j.stderrBytes },
@@ -471,6 +491,7 @@ export class SshManager {
     await this.closeClient(c);
     await Promise.all([...this.jobs.values()].filter((j) => j.c === c).map((j) => j.done));
     c.status = 'closed';
+    c.note = undefined;
     return this.view(c);
   }
   async exec(owner, args, signal) {
@@ -504,7 +525,8 @@ export class SshManager {
   }
   async execReserved(owner, args, signal, command, waitMs, timeoutMs, queueTimeoutMs, limit, reservation) {
     const requestedAt = performance.now();
-    const { c, reused, connectionMs } = await this.connect(owner, args, signal);
+    const { host, connectionId } = args;
+    const { c, reused, connectionMs } = await this.connect(owner, { host, connectionId }, signal);
     const queueAt = performance.now();
     // FIFO admission. Never yield between winning a slot and incrementing c.active.
     if (c.active >= this.maxChannels || c.queue.length) {
@@ -555,6 +577,7 @@ export class SshManager {
       id: id('sshjob'),
       owner,
       c,
+      summary: jobDescription(args.description),
       generation: c.generation,
       status: 'running',
       commandBytes: command.commandBytes,
@@ -910,11 +933,15 @@ export class SshManager {
       this.disposeSession(owner),
     );
     this.disposing = true;
-    await Promise.all(pending);
-    this.closed = true;
-    const root = resolve(this.root);
-    if (dirname(root) !== resolve(tmpdir()) || !basename(root).startsWith('sshtk-'))
-      throw new Error('Unsafe runtime directory cleanup');
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await Promise.all(pending);
+      this.closed = true;
+      const root = resolve(this.root);
+      if (dirname(root) !== resolve(tmpdir()) || !basename(root).startsWith('sshtk-'))
+        throw new Error('Unsafe runtime directory cleanup');
+      rmSync(root, { recursive: true, force: true });
+    } finally {
+      await this.hostMemory?.close();
+    }
   }
 }
