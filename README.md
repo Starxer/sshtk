@@ -15,7 +15,7 @@ sshtk --version
 command -v sshtk
 ```
 
-For a source checkout without a global install, use the absolute path to `src/server.js` as the executable after `npm ci`. The package is private; it is not published to the npm registry. Run `sshtk` directly, not via `npm start`: stdout is reserved for MCP messages. Use `sshtk --help` outside the MCP session.
+For a source checkout without a global install, use the absolute path to `src/server.js` as the executable after `npm ci`. The source is available under the [MIT License](LICENSE). The npm package is marked `private` to prevent accidental registry publication; install it from this repository. Run `sshtk` directly, not via `npm start`: stdout is reserved for MCP messages. Use `sshtk --help` outside the MCP session.
 
 ## Connect a client
 

@@ -3,7 +3,7 @@
   "version": "0.5.0",
   "description": "Local stdio MCP server for persistent OpenSSH connections and bounded background jobs",
   "private": true,
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "bin": { "sshtk": "src/server.js" },
   "files": ["src/server.js", "src/tools.js", "src/manager.js"],
