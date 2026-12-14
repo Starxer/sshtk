@@ -1,0 +1,14 @@
+node_modules/
+*.tgz
+*.log
+.env*
+.ssh/
+*.pem
+*.key
+*.pub
+id_*
+ssh_config*
+known_hosts*
+*.sock
+coverage/
+.DS_Store
