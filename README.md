@@ -1,10 +1,10 @@
 # sshtk
 
-A local **stdio MCP server** that reuses native OpenSSH connections across tool calls. It runs as a child of your MCP client. No listening port, separate daemon, remote helper or agent-specific plugin is required.
+A local **stdio MCP server** that reuses SSH connections through the Node.js `ssh2` library across tool calls. It runs as a child of your MCP client. No listening port, separate daemon, remote helper or agent-specific plugin is required.
 
 ## Install
 
-Use Node.js 22+ on a Unix host with `/usr/bin/ssh` and OpenSSH control socket support. The integration tests run on Linux. From a trusted checkout:
+Use Node.js 22+ on Windows, Linux or macOS. The MCP host needs no system SSH executable, control socket or WSL. Remote commands still require a POSIX-compatible `sh` on the destination. From a trusted checkout:
 
 ```sh
 npm ci --ignore-scripts
@@ -12,10 +12,10 @@ npm test                   # optional; see test requirements below
 npm pack --ignore-scripts
 npm install -g --ignore-scripts ./sshtk-0.5.0.tgz
 sshtk --version
-command -v sshtk
+sshtk --help
 ```
 
-For a source checkout without a global install, use the absolute path to `src/server.js` as the executable after `npm ci`. The source is available under the [MIT License](LICENSE). The npm package is marked `private` to prevent accidental registry publication; install it from this repository. Run `sshtk` directly, not via `npm start`: stdout is reserved for MCP messages. Use `sshtk --help` outside the MCP session.
+For a source checkout, run `npm ci --ignore-scripts` and configure the MCP client with `"command": "node"` and `"args": ["D:/projects/sshtk/src/server.js"]`, substituting the absolute script path on your machine. In Windows PowerShell you can use `npm.cmd`. The source is available under the [MIT License](LICENSE). The npm package is marked `private` to prevent accidental registry publication; install it from this repository. Run `sshtk` directly, not via `npm start`: stdout is reserved for MCP messages. Use `sshtk --help` outside the MCP session.
 
 ## Connect a client
 
@@ -32,12 +32,29 @@ First configure a trusted, literal SSH alias such as `devbox` in your local Open
 }
 ```
 
-If the client does not inherit your shell's PATH, use the absolute executable path and ensure `node` is also on PATH, or invoke Node with the script as its first argument. If authentication uses `ssh-agent`, the client must pass the appropriate `SSH_AUTH_SOCK`.
+If the client does not inherit your shell's PATH, use the absolute executable path and ensure `node` is also on PATH, or invoke Node with the script as its first argument. For agent authentication, pass `SSH_AUTH_SOCK` or configure `IdentityAgent`. Windows defaults to the OpenSSH agent named pipe.
 
 - `SSHTK_MCP_HOSTS` (required): comma-separated, case-sensitive local alias names. Startup fails if any entry is missing. Addresses, usernames, ports and jump chains are not supplied by tools; configure them in OpenSSH. Only approved aliases may be selected as destinations. Their trusted OpenSSH configuration can use `ProxyJump` through other hosts.
-- `SSHTK_MCP_SSH_CONFIG` (optional): absolute path to an alternative local config. Discovery supports simple `Host` lines and common `Include` patterns on a best-effort basis, not wildcard-only hosts, quoted names or a full OpenSSH parser. OpenSSH evaluates the actual routes and authentication options.
+- `SSHTK_MCP_SSH_CONFIG` (optional): absolute path to an alternative local config. Use a dedicated config when your regular SSH client relies on unsupported features.
 
-**Trust boundary:** tools may execute arbitrary commands on approved hosts as your SSH account. The alias list is not a remote shell sandbox. Local OpenSSH configuration is trusted code (`ProxyCommand`, `Match exec`). Only enable this server for trusted clients. It uses batch authentication and strict host-key checking, disables agent forwarding, additional forwarding and local commands on managed connections. Never put credentials in descriptions, command text or logs.
+### SSH configuration and migration
+
+The client resolves common OpenSSH settings locally. A minimal configuration for an already verified host is
+
+```sshconfig
+Host devbox
+    HostName dev.example.org
+    Port 22
+    User deploy
+    IdentityFile ~/.ssh/id_ed25519
+    UserKnownHostsFile ~/.ssh/known_hosts
+```
+
+Use forward slashes and quote paths containing spaces on Windows. The default user config is `~/.ssh/config`. Literal aliases, wildcard defaults, `Include`, common `Match` predicates, `ProxyJump`, `HostKeyAlias` and custom known-hosts files are supported. Only literal aliases may be approved as destinations. Jump hosts are selected by trusted configuration. Verify the key of each hop independently before adding it to known_hosts. For a nonstandard port, use `[hostname]:port` unless a host key alias is set.
+
+This is a subset of OpenSSH configuration. Local command execution through `ProxyCommand` or `Match exec`, certificate authorities, GSSAPI and interactive password prompts are unsupported. Review any other custom client directives before migrating. Use an agent for encrypted keys. No agent forwarding is enabled.
+
+**Trust boundary:** tools may execute arbitrary commands on approved hosts as your SSH account. Only enable this server for trusted clients. Keep config and key files private. Never put credentials in descriptions, command text or logs.
 
 ## Tools
 
@@ -63,20 +80,22 @@ Example `ssh_exec` arguments:
 }
 ```
 
-Check the returned `status` and `exitCode`. If still running, collect the `jobId` with `ssh_job_output`. Reusing the same master reports `connectionReused: true` and the same `connectionId` and `generation`. A reconnect increments the generation; explicit disconnect invalidates the ID but retains old job records.
+Check the returned `status` and `exitCode`. If still running, collect the `jobId` with `ssh_job_output`. Reusing the same SSH connection reports `connectionReused: true` and the same `connectionId` and `generation`. A reconnect increments the generation; explicit disconnect invalidates the ID but retains old job records.
 
 ### Timing, limits and failures
 
-- Up to 16 connections per process, 4 channels per connection. `ssh_connections` reports `activeJobs`, `channelLimit`, `availableChannels` and `queuedJobs`. SSH setup or master validation happens before queueing (connection timeout: 30 seconds).
+- Up to 16 connections per process, 4 channels per connection. `ssh_connections` reports `activeJobs`, `channelLimit`, `availableChannels` and `queuedJobs`. Connection setup happens before queueing (connection timeout: 30 seconds).
 - `queueTimeoutMs`: 0–30000 ms, default 0. A full connection immediately returns `SSH_CHANNEL_BUSY` unless a positive FIFO wait is requested. `SSH_QUEUE_TIMEOUT` means the slot wait expired. Both return `executionMayHaveStarted: false` and `retrySafe: true`; no job is created. Cancelled waiters release their reservations.
 - `waitMs`: 0–30000 ms after dispatch; default 10000 for execution, 0 for output reads. Set to 0 for a background job. `timeoutMs` separately limits the local channel after dispatch (0 = unlimited, maximum 24 hours). Set the MCP client's own deadline to account for setup, queueing and foreground wait.
 - A process retains up to 128 jobs including pending reservations. Job results include `quota`; below 20% remaining, `quota.low` and `quota.warning` prompt cleanup. No automatic history deletion. Save needed output before release. `SSH_JOB_HISTORY_LIMIT` means nothing was dispatched.
 - Inline output defaults to 32 KiB combined, adjustable with `outputLimitBytes` (256–262144 bytes). Each stream retains its first 16 MiB, counting excess as `droppedBytes`. Follow `hasMoreOutput` and `outputMayGrow`; `outputComplete` is false for known loss or uncertain termination. Cursors are byte offsets; use returned cursors to preserve UTF-8 boundaries.
-- File export copies retained bytes from the cursor into private local files (0600 under a 0700 directory). Repeated exports overwrite the snapshots. Release or normal server shutdown removes them. File paths are on the MCP host.
-- `completed` can include nonzero remote exit codes. Transport loss, exit 255 and cancellation are reported conservatively as `unknown`. Never blindly replay a possibly dispatched command. The server does not automatically retry it. A local timeout or channel close is not proof a remote process stopped.
+- File export copies retained bytes from the cursor into private local files (0600 under a 0700 directory on Unix, inherited temporary-directory permissions on Windows). Repeated exports overwrite the snapshots. Release or normal server shutdown removes them. File paths are on the MCP host.
+- `completed` can include nonzero remote exit codes. An explicit remote exit status of 255 is now distinguishable from local SSH errors and counts as a completed command. Transport loss without a confirmed exit status and cancellation are reported conservatively as `unknown`. Never blindly replay a possibly dispatched command. The server does not automatically retry it. A local timeout or channel close is not proof a remote process stopped.
 
-Each server process owns one pool. If a client shares that process across conversations, those conversations share jobs and connections. Use separate processes for isolation. Idle masters persist across turns, not across process restarts. EOF, SIGINT or SIGTERM initiates cleanup; forced process kills cannot guarantee cleanup.
+Each server process owns one pool. If a client shares that process across conversations, those conversations share jobs and connections. Use separate processes for isolation. Idle connections persist across turns, not across process restarts. EOF, SIGINT or SIGTERM initiates cleanup; forced process kills cannot guarantee cleanup.
 
 ## Tests
 
-`npm test` starts a temporary loopback-only OpenSSH server with disposable keys and config. It requires `ssh-keygen`, `/usr/sbin/sshd` and permission to launch it. Tests exercise the manager and real MCP stdio protocol, including alias policy, jump connections, reconnect validation, channel pressure, cancellation, output, quotas and process isolation. Set `SSHTK_TEST_PACKAGE_DIR` to an absolute installed package directory to verify a packaged build.
+`npm test` starts a temporary loopback-only ssh2 server with disposable keys. Tests cover MCP stdio, configuration, host verification, jump connections, reconnects, cancellation, output, quotas and process isolation. No external SSH account is needed. Set `SSHTK_TEST_PACKAGE_DIR` to an absolute installed package directory to exercise a packaged build.
+
+CI runs the suite on Windows, Linux and macOS with Node.js 22 and 24. Linux also runs `node --test checks/openssh.js` for interoperability with a real loopback OpenSSH daemon. That additional check requires `ssh-keygen`, `/usr/sbin/sshd` and permission to start it.

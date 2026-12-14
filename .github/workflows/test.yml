@@ -1,0 +1,35 @@
+name: SSH compatibility
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Exercise remote shell behavior with Git for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:SSHTK_TEST_SHELL = 'C:\Program Files\Git\bin\sh.exe'
+          $env:Path = 'C:\Program Files\Git\usr\bin;' + $env:Path
+          npm.cmd test
+      - name: Check interoperability with OpenSSH
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+          sudo mkdir -p /run/sshd
+          node --test checks/openssh.js

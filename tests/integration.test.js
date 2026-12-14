@@ -1,60 +1,25 @@
 import { test, after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, statSync } from 'node:fs';
-import { tmpdir, userInfo } from 'node:os';
-import { join, resolve, dirname } from 'node:path';
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { createServer } from 'node:net';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, statSync, fstatSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve, dirname, basename } from 'node:path';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { fixtureShell, startSshFixture } from './ssh-fixture.js';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import ssh2 from 'ssh2';
 const packageRoot = process.env.SSHTK_TEST_PACKAGE_DIR || fileURLToPath(new URL('../', import.meta.url));
-const { SshManager, remoteCommand } = await import(pathToFileURL(join(packageRoot, 'src/manager.js')).href);
+const { SshManager, remoteCommand, quote } = await import(pathToFileURL(join(packageRoot, 'src/manager.js')).href);
 const approved = new Set(['fixture', 'viajump']);
-let root, daemon, manager, port;
+let root, fixture, manager;
 const command = (...args) => execFileSync(args[0], args.slice(1), { encoding: 'utf8' });
 before(async () => {
-  assert.ok(existsSync('/usr/sbin/sshd'), 'Integration tests require /usr/sbin/sshd');
-  root = mkdtempSync(join(tmpdir(), 'sshtk-test-'));
-  port = await new Promise((res) => {
-    const s = createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const p = s.address().port;
-      s.close(() => res(p));
-    });
-  });
-  command('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', join(root, 'host'));
-  command('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', join(root, 'client'));
-  writeFileSync(join(root, 'authorized'), readFileSync(join(root, 'client.pub')), { mode: 0o600 });
-  writeFileSync(
-    join(root, 'known_hosts'),
-    `[127.0.0.1]:${port} ${readFileSync(join(root, 'host.pub'), 'utf8')}`,
-  );
-  writeFileSync(
-    join(root, 'sshd_config'),
-    `Port ${port}\nListenAddress 127.0.0.1\nHostKey ${root}/host\nPidFile ${root}/pid\nAuthorizedKeysFile ${root}/authorized\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nPermitRootLogin yes\nLogLevel ERROR\n`,
-  );
-  const validation = spawnSync('/usr/sbin/sshd', ['-t', '-f', join(root, 'sshd_config')], {
-    encoding: 'utf8',
-  });
-  assert.equal(validation.status, 0, validation.stderr);
-  daemon = spawn('/usr/sbin/sshd', ['-D', '-e', '-f', join(root, 'sshd_config')], {
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  let errors = '';
-  daemon.stderr.on('data', (c) => (errors += c));
-  await new Promise((res, rej) => {
-    const t = setTimeout(res, 150);
-    daemon.once('error', rej);
-    daemon.once('exit', () => {
-      clearTimeout(t);
-      rej(new Error(errors));
-    });
-  });
-  writeFileSync(
-    join(root, 'ssh_config'),
-    `Host fixture\n HostName 127.0.0.1\n Port ${port}\n User ${userInfo().username}\n IdentityFile ${root}/client\n IdentitiesOnly yes\n UserKnownHostsFile ${root}/known_hosts\nHost hop\n HostName 127.0.0.1\n Port ${port}\n User ${userInfo().username}\n IdentityFile ${root}/client\n IdentitiesOnly yes\n UserKnownHostsFile ${root}/known_hosts\nHost viajump\n HostName 127.0.0.1\n Port ${port}\n User ${userInfo().username}\n IdentityFile ${root}/client\n IdentitiesOnly yes\n UserKnownHostsFile ${root}/known_hosts\n ProxyJump hop\n`,
-  );
+  root = mkdtempSync(join(tmpdir(), 'sshtk-test-测试 space-'));
+  fixture = await startSshFixture(root, quote);
   manager = new SshManager({
     allowed: approved,
     sshConfigPath: join(root, 'ssh_config'),
@@ -63,16 +28,20 @@ before(async () => {
 });
 after(async () => {
   await manager?.dispose();
-  daemon?.kill('SIGTERM');
+  await fixture?.close();
   if (root) {
     assert.equal(dirname(resolve(root)), resolve(tmpdir()));
-    assert.ok(root.split('/').at(-1).startsWith('sshtk-test-'));
+    assert.ok(basename(root).startsWith('sshtk-test-'));
     rmSync(root, { recursive: true, force: true });
   }
 });
 test('remote cwd failure cannot fall through when env is supplied', () => {
+  assert.equal(remoteCommand({ command: 'true', cwd: '/no path', env: { X: 'a b' } }),
+    "cd -- '/no path' && { export X='a b'; exec sh -c 'true'; }");
+  assert.equal(quote("a'b"), "'a'\\''b'");
+  if (!fixtureShell) return;
   const result = spawnSync(
-    'sh',
+    fixtureShell,
     [
       '-c',
       remoteCommand({ command: 'printf SHOULD_NOT_RUN', cwd: '/sshtk-nonexistent', env: { X: 'value' } }),
@@ -82,10 +51,58 @@ test('remote cwd failure cannot fall through when env is supplied', () => {
   assert.notEqual(result.status, 0);
   assert.equal(result.stdout, '');
   assert.equal(
-    command('sh', '-c', remoteCommand({ command: 'printf "%s" "$X"', env: { X: "a'b ; $(false)" } })),
+    command(fixtureShell, '-c', remoteCommand({ command: 'printf "%s" "$X"', env: { X: "a'b ; $(false)" } })),
     "a'b ; $(false)",
   );
 });
+test('IdentitiesOnly can authenticate via agent with only a public key file', async (t) => {
+  const key = ssh2.utils.parseKey(readFileSync(join(root, 'client')));
+  const publicKey = join(root, 'agent.pub');
+  writeFileSync(publicKey, key.type + ' ' + key.getPublicSSH().toString('base64'));
+  const endpoint = process.platform === 'win32'
+    ? '\\\\.\\pipe\\sshtk-' + randomUUID()
+    : join(root, 'a');
+  let signatures = 0;
+  const agent = createServer((socket) => {
+    const protocol = new ssh2.AgentProtocol(false);
+    protocol.on('identities', (request) => protocol.getIdentitiesReply(request, [key]));
+    protocol.on('sign', (request, identity, data, flags) => {
+      assert.deepEqual(identity.getPublicSSH(), key.getPublicSSH());
+      signatures++;
+      protocol.signReply(request, key.sign(data, flags.hash));
+    });
+    socket.pipe(protocol).pipe(socket);
+  });
+  agent.listen(endpoint);
+  await once(agent, 'listening');
+  const path = join(root, 'agent.conf');
+  const config = readFileSync(join(root, 'ssh_config'), 'utf8')
+    .replace(/IdentityFile .+/, 'IdentityFile "' + publicKey + '"\n  IdentityAgent "' + endpoint + '"');
+  writeFileSync(path, config);
+  const m = new SshManager({ allowed: approved, sshConfigPath: path, connectTimeoutSeconds: 4 });
+  t.after(async () => {
+    await m.dispose();
+    await new Promise((resolve) => agent.close(resolve));
+  });
+  await m.connect('agent', { host: 'fixture' });
+  assert.equal(signatures, 1);
+});
+
+test('each hop verifies its host key and a two-hop route can be disposed', async (t) => {
+  const path = join(root, 'chain.conf');
+  const base = readFileSync(join(root, 'ssh_config'), 'utf8');
+  const m = new SshManager({ allowed: approved, sshConfigPath: path, connectTimeoutSeconds: 6 });
+  t.after(() => m.dispose());
+  for (const alias of ['fixture', 'hop', 'viajump']) {
+    writeFileSync(path, `Host ${alias}\n  HostKeyAlias untrusted.invalid\nHost fixture\n  ProxyJump hop,viajump\n` + base);
+    await assert.rejects(m.connect('chain', { host: 'fixture' }), /Host key verification failed/i);
+  }
+  writeFileSync(path, 'Host fixture\n  ProxyJump hop,viajump\n' + base);
+  const result = await m.exec('chain', { host: 'fixture', command: 'printf chain', waitMs: 3000 });
+  assert.equal(result.stdout, 'chain');
+  assert.equal(result.exitCode, 0);
+});
+
 test('persistent reuse, local config precedence, isolation, incremental logs', async () => {
   const first = await manager.exec('one', {
     host: 'fixture',
@@ -100,11 +117,12 @@ test('persistent reuse, local config precedence, isolation, incremental logs', a
   assert.equal(second.connectionId, first.connectionId);
   assert.equal(second.generation, first.generation);
   assert.equal(second.connectionReused, true);
+  assert.equal(fixture.clientFor('printf second'), fixture.clientFor('printf first'));
   const another = await manager.exec('two', { host: 'fixture', command: 'printf isolated', waitMs: 1000 });
   assert.notEqual(another.connectionId, first.connectionId);
   assert.notEqual(
-    manager.owned('one', first.connectionId).socket,
-    manager.owned('two', another.connectionId).socket,
+    fixture.clientFor('printf first'),
+    fixture.clientFor('printf isolated'),
   );
   assert.throws(() => manager.output('two', { jobId: first.jobId }), /not found/);
   await assert.rejects(manager.connect('two', { connectionId: first.connectionId }), /not found/);
@@ -137,8 +155,9 @@ test('bounded logs, timeout uncertainty, reconnect generation, close invalidatio
   assert.equal(result.truncated, true);
   assert.equal(Buffer.byteLength(result.stdout), 256);
   const c = manager.owned('three', result.connectionId);
-  c.master.kill('SIGTERM');
-  await c.master.done;
+  const closed = c.transport.closed;
+  fixture.drop('printf %01000d 1');
+  await closed;
   const next = await manager.exec('three', {
     connectionId: c.id,
     command: 'printf reconnected',
@@ -165,8 +184,7 @@ test('lost transport never replays a dispatched command', async () => {
     waitMs: 100,
   });
   const c = manager.owned('loss', job.connectionId);
-  c.master.kill('SIGKILL');
-  await c.master.done;
+  fixture.drop('printf dispatched; sleep 5; printf finished');
   const outcome = await manager.jobOutput('loss', { jobId: job.jobId, waitMs: 2000 });
   assert.equal(outcome.status, 'unknown');
   assert.equal(outcome.retrySafe, false);
@@ -256,7 +274,7 @@ test('private file snapshots, dropped-byte accounting and cleanup', async () => 
     });
     assert.equal(saved.stdout, '');
     assert.equal(saved.files.stdout.bytes, 768);
-    assert.equal(statSync(saved.files.stdout.path).mode & 0o777, 0o600);
+      if (process.platform !== 'win32') assert.equal(statSync(saved.files.stdout.path).mode & 0o777, 0o600);
     assert.equal(readFileSync(saved.files.stdout.path).length, 768);
     assert.equal(saved.hasMoreOutput, false);
     assert.equal(saved.outputComplete, false);
@@ -267,7 +285,7 @@ test('private file snapshots, dropped-byte accounting and cleanup', async () => 
     await limited.dispose();
   }
 });
-test('timing stages, exit code ambiguity and no implicit set-e', async () => {
+test('timing, explicit and missing exit status, and no implicit set-e', async () => {
   const delayed = await manager.exec('timing', {
     host: 'fixture',
     command: 'sleep 0.2; printf delayed',
@@ -275,7 +293,7 @@ test('timing stages, exit code ambiguity and no implicit set-e', async () => {
   });
   assert.ok(delayed.timing.connectionMs >= 0);
   assert.ok(delayed.timing.firstOutputMs >= 150);
-  assert.equal(delayed.timing.remoteStartConfirmed, null);
+  assert.equal(delayed.timing.remoteStartConfirmed, true);
   assert.equal(delayed.exitCodeSource, 'remote-command');
   const silent = await manager.exec('timing', { host: 'fixture', command: 'true', waitMs: 2000 });
   assert.equal(silent.timing.firstOutputMs, null);
@@ -283,12 +301,18 @@ test('timing stages, exit code ambiguity and no implicit set-e', async () => {
   const failed = await manager.exec('timing', { host: 'fixture', command: 'exit 7', waitMs: 2000 });
   assert.equal(failed.exitCode, 7);
   assert.equal(failed.status, 'completed');
-  const ambiguous = await manager.exec('timing', { host: 'fixture', command: 'exit 255', waitMs: 2000 });
-  assert.equal(ambiguous.status, 'unknown');
-  assert.equal(ambiguous.exitCodeSource, 'ambiguous-ssh-or-remote');
-  assert.equal(ambiguous.outputComplete, false);
+  const explicit = await manager.exec('timing', { host: 'fixture', command: 'exit 255', waitMs: 2000 });
+  assert.equal(explicit.status, 'completed');
+  assert.equal(explicit.exitCode, 255);
+  assert.equal(explicit.exitCodeSource, 'remote-command');
+  assert.equal(explicit.outputComplete, true);
+  const unknown = await manager.exec('timing', { host: 'fixture', command: 'fixture-close-without-exit', waitMs: 2000 });
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.exitCode, null);
+  assert.equal(unknown.exitCodeSource, 'unknown');
+  assert.equal(unknown.outputComplete, false);
   const next = await manager.exec('timing', { host: 'fixture', command: 'false; true', waitMs: 2000 });
-  assert.equal(next.generation, ambiguous.generation);
+  assert.equal(next.generation, explicit.generation);
   assert.equal(next.exitCode, 0);
   const long = await manager.exec('timing', { host: 'fixture', command: 'sleep 3', waitMs: 0 });
   const cancelled = await manager.cancel('timing', long.jobId);
@@ -330,7 +354,7 @@ test('release recovers quota without reconnecting and closes log descriptors', a
       const result = m.releaseJobs('release', { jobIds: [job.jobId], confirmDiscard: true });
       assert.equal(result.quota.remaining, 1);
       assert.equal(existsSync(saved.files.stdout.path), false);
-      assert.throws(() => statSync(`/proc/self/fd/${fd}`), /ENOENT/);
+      assert.throws(() => fstatSync(fd), { code: 'EBADF' });
       assert.throws(() => m.output('release', { jobId: job.jobId }), /not found/);
     }
   } finally {
@@ -369,7 +393,7 @@ test('reservations bound concurrent dispatch and failed connects free reservatio
 });
 test('release batch validates all jobs and unknown evidence requires confirmation', async () => {
   const done = await manager.exec('batch', { host: 'fixture', command: 'true', waitMs: 2000 });
-  const unknown = await manager.exec('batch', { host: 'fixture', command: 'exit 255', waitMs: 2000 });
+  const unknown = await manager.exec('batch', { host: 'fixture', command: 'fixture-close-without-exit', waitMs: 2000 });
   assert.throws(
     () => manager.releaseJobs('batch', { jobIds: [done.jobId, 'missing'], confirmDiscard: true }),
     /not found/,
@@ -457,16 +481,16 @@ test('bounded queue admits jobs in order and forced disconnect wakes all waiters
   }
 });
 test(
-  'MCP stdio lists tools, reuses a master, isolates processes and cleans up on EOF',
+  'MCP stdio lists tools, reuses an SSH connection, isolates processes and cleans up on EOF',
   { timeout: 20000 },
   async () => {
     const entry = join(packageRoot, 'src/server.js');
     for (const flag of ['--version', '--help']) {
-      const cli = spawnSync(entry, [flag], { encoding: 'utf8', timeout: 3000 });
+      const cli = spawnSync(process.execPath, [entry, flag], { encoding: 'utf8', timeout: 3000 });
       assert.equal(cli.status, 0);
       assert.match(cli.stdout, flag === '--version' ? /^\d+\.\d+\.\d+/ : /SSHTK_MCP_HOSTS/);
     }
-    const noAllowlist = spawnSync(entry, [], {
+    const noAllowlist = spawnSync(process.execPath, [entry], {
       env: { ...process.env, SSHTK_MCP_HOSTS: '' },
       encoding: 'utf8',
       timeout: 3000,
@@ -478,8 +502,8 @@ test(
     const start = async () => {
       const client = new Client({ name: 'sshtk-integration', version: '1.0.0' });
       const transport = new StdioClientTransport({
-        command: entry,
-        args: [],
+        command: process.execPath,
+        args: [entry],
         env: { SSHTK_MCP_HOSTS: 'fixture,viajump', SSHTK_MCP_SSH_CONFIG: join(root, 'ssh_config') },
         stderr: 'pipe',
       });
@@ -605,7 +629,7 @@ test(
     }
   },
 );
-test('Session disposal closes masters and invalidates jobs', async () => {
+test('Session disposal closes SSH connections and invalidates jobs', async () => {
   const result = await manager.exec('dispose', { host: 'fixture', command: 'sleep 5', waitMs: 0 });
   await manager.disposeSession('dispose');
   assert.throws(() => manager.output('dispose', { jobId: result.jobId }), /MCP session is closed/);

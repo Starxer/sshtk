@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import {
   mkdtempSync,
   chmodSync,
@@ -6,16 +5,17 @@ import {
   closeSync,
   writeSync,
   readSync,
-  readFileSync,
-  existsSync,
-  globSync,
   rmSync,
   constants,
 } from 'node:fs';
 import { performance } from 'node:perf_hooks';
-import { tmpdir, homedir } from 'node:os';
-import { join, resolve, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { discoverAliases } from './ssh-config.js';
+import { connectSSH } from './ssh.js';
+
+export { discoverAliases };
 
 const id = (prefix) => `${prefix}_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
 export function integer(value, fallback, min, max, name) {
@@ -51,56 +51,6 @@ export function remoteCommand(args) {
     ? `cd -- ${quote(args.cwd)} && { ${pre}exec sh -c ${quote(args.command)}; }`
     : `${pre}exec sh -c ${quote(args.command)}`;
 }
-export function discoverAliases(path = join(homedir(), '.ssh/config'), seen = new Set()) {
-  path = resolve(path);
-  if (seen.has(path) || seen.size >= 64 || !existsSync(path)) return [];
-  seen.add(path);
-  const aliases = [];
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
-    const m = line.trim().match(/^(Host|Include)\s+(.+)$/i);
-    if (!m) continue;
-    const words = m[2].replace(/\s+#.*$/, '').split(/\s+/);
-    if (m[1].toLowerCase() === 'host')
-      aliases.push(...words.filter((w) => /^[A-Za-z0-9_.-]+$/.test(w) && !w.startsWith('-')));
-    else
-      for (const word of words) {
-        const expanded = word.startsWith('~/')
-          ? join(homedir(), word.slice(2))
-          : resolve(join(homedir(), '.ssh'), word);
-        try {
-          for (const file of globSync(expanded)) aliases.push(...discoverAliases(file, seen));
-        } catch {
-          /* discovery is best effort */
-        }
-      }
-  }
-  return [...new Set(aliases)];
-}
-function launch(executable, args) {
-  const child = spawn(executable, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, SSH_ASKPASS_REQUIRE: 'never' },
-  });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => {
-    stderr = (stderr + chunk.toString()).slice(-8192);
-  });
-  child.done = new Promise((resolveDone) => {
-    child.on('error', (error) => resolveDone({ code: null, error: error.message, stderr }));
-    child.on('close', (code, signal) => resolveDone({ code, signal, stderr }));
-  });
-  return child;
-}
-async function run(executable, args, timeout = 5000) {
-  const child = launch(executable, args);
-  child.stdout.resume();
-  const timer = setTimeout(() => child.kill('SIGKILL'), timeout);
-  try {
-    return await child.done;
-  } finally {
-    clearTimeout(timer);
-  }
-}
 function wait(ms, signal) {
   signal?.throwIfAborted();
   return new Promise((res, rej) => {
@@ -130,6 +80,21 @@ async function waitForJob(job, ms, signal) {
   }
 }
 
+async function waitForConnection(connecting, signal) {
+  if (!signal) return connecting;
+  signal.throwIfAborted();
+  let abort;
+    const aborted = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([connecting, aborted]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 // Keep a valid UTF-8 sequence together. Incomplete suffixes remain unread until
 // the next page/chunk; malformed bytes are decoded with an explicit warning.
 export function utf8PrefixLength(buf, final = false) {
@@ -152,7 +117,7 @@ export function utf8PrefixLength(buf, final = false) {
 export class SshManager {
   constructor(config = {}) {
     this.config = config;
-    this.ssh = config.sshExecutable ?? '/usr/bin/ssh';
+    this.sshConfigPath = config.sshConfigPath;
     this.root = mkdtempSync(join(tmpdir(), 'sshtk-'));
     chmodSync(this.root, 0o700);
     this.connections = new Map();
@@ -178,36 +143,9 @@ export class SshManager {
   }
   target({ host }) {
     if (!this.config.allowed?.has(host)) throw new Error('SSH alias not allowed by this MCP server');
-    if (!discoverAliases(this.config.sshConfigPath).includes(host))
+    if (!discoverAliases(this.sshConfigPath).includes(host))
       throw new Error('SSH alias no longer configured');
-    return { host, destination: host };
-  }
-  base(c) {
-    return [
-      ...(this.config.sshConfigPath ? ['-F', this.config.sshConfigPath] : []),
-      '-S',
-      c.socket,
-      '-o',
-      'BatchMode=yes',
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-o',
-      'ForwardAgent=no',
-      '-o',
-      'ClearAllForwardings=yes',
-      '-o',
-      'PermitLocalCommand=no',
-      '-o',
-      'RequestTTY=no',
-      '-o',
-      `ConnectTimeout=${this.connectSeconds}`,
-      '-o',
-      'ConnectionAttempts=1',
-      '-o',
-      'ServerAliveInterval=20',
-      '-o',
-      'ServerAliveCountMax=3',
-    ];
+    return { host };
   }
   view(c) {
     return {
@@ -262,7 +200,6 @@ export class SshManager {
           queue: [],
           createdAt: new Date().toISOString(),
         };
-        c.socket = join(this.root, c.id);
         this.connections.set(c.id, c);
       }
     }
@@ -273,24 +210,22 @@ export class SshManager {
         c.connecting = null;
       });
     }
-    await c.connecting;
+    await waitForConnection(c.connecting, signal);
     this.assertOwner(owner);
     signal?.throwIfAborted();
+    if (c.closing || c.status !== 'ready') throw new Error('Connection is not ready');
     return { c, reused: previousGeneration === c.generation, connectionMs: performance.now() - started };
   }
   async reconnect(owner, connectionId, signal) {
     const c = this.owned(owner, connectionId);
     signal?.throwIfAborted();
-    this.target(c.target); // Validate the current alias before touching an existing master.
+    this.target(c.target);
     if (c.active || c.queue.length || c.connecting || c.closing || c.reconnecting) {
       throw new Error('Connection busy; finish or cancel pending work before reconnecting');
     }
     c.reconnecting = true;
     try {
-      if (c.master) {
-        c.master.kill('SIGTERM');
-        await c.master.done;
-      }
+      await this.closeClient(c);
       this.assertOwner(owner);
       c.status = 'disconnected';
     } finally {
@@ -300,70 +235,60 @@ export class SshManager {
     return { ...this.view(c), reused: false };
   }
   async ensureReady(c) {
-    if (
-      c.status === 'ready' &&
-      (await run(this.ssh, [...this.base(c), '-O', 'check', c.target.destination])).code === 0
-    )
-      return;
+    if (c.status === 'ready') return;
     if (c.active || c.queue.length)
       throw new Error('Connection lost with pending jobs; inspect their outcomes before reconnecting');
     this.target(c.target);
-    if (c.master) {
-      c.master.kill('SIGTERM');
-      await c.master.done;
-    }
-    if (existsSync(c.socket)) {
-      if (dirname(resolve(c.socket)) !== resolve(this.root)) throw new Error('Unsafe socket cleanup');
-      rmSync(c.socket);
-    }
-    if (this.closed || this.closedSessions.has(c.owner) || c.closing) throw new Error('Connection disposed');
+    if (this.closed || this.disposing || this.closedSessions.has(c.owner) || c.closing)
+      throw new Error('Connection disposed');
     c.status = 'connecting';
     c.generation++;
-    const master = launch(this.ssh, [
-      ...this.base(c),
-      '-o',
-      'ControlMaster=yes',
-      '-o',
-      'ControlPersist=no',
-      '-N',
-      c.target.destination,
-    ]);
-    c.master = master;
-    master.stdout.resume();
-    let exited;
-    master.done.then((outcome) => {
-      exited = outcome;
-      if (c.master === master && c.status !== 'closed') {
-        c.status = 'broken';
-        for (const ticket of c.queue) ticket.wake?.();
-      }
-    });
+    const controller = new AbortController();
+    c.connectAbort = controller;
     try {
-      const deadline = performance.now() + this.connectSeconds * 1000 + 2000;
-      while (
-        !exited &&
-        performance.now() < deadline &&
-        !this.closed &&
-        !c.closing &&
-        !this.closedSessions.has(c.owner)
-      ) {
-        if (
-          existsSync(c.socket) &&
-          (await run(this.ssh, [...this.base(c), '-O', 'check', c.target.destination], 1000)).code === 0
-        ) {
-          if (exited || c.closing || this.closed) break;
-          c.status = 'ready';
-          return;
-        }
-        await wait(50);
+      const client = await connectSSH({
+        host: c.target.host,
+        configPath: this.sshConfigPath,
+        timeoutMs: this.connectSeconds * 1000,
+        signal: controller.signal,
+      });
+      const transport = { client, jobs: new Set() };
+      c.transport = transport;
+      client.on('error', (error) => {
+        transport.error = error;
+      });
+      transport.closed = new Promise((resolveClose) => {
+        client.once('close', () => {
+          transport.closeError = transport.error?.message ?? 'SSH connection closed';
+          if (c.transport === transport) {
+            c.transport = null;
+            if (!c.closing) c.status = 'broken';
+            for (const ticket of c.queue) ticket.wake?.();
+          }
+          // ssh2 closes channel streams after emitting the client close event.
+          setImmediate(() => {
+            for (const j of transport.jobs) j.finish({ error: transport.closeError });
+            resolveClose();
+          });
+        });
+      });
+      if (controller.signal.aborted) {
+        await this.closeClient(c);
+        controller.signal.throwIfAborted();
       }
-      throw new Error(`SSH connection failed: ${exited?.error ?? exited?.stderr ?? 'timeout or disposal'}`);
+      c.status = 'ready';
     } catch (error) {
-      master.kill('SIGKILL');
-      await master.done;
-      c.status = 'broken';
-      throw error;
+      if (!c.closing) c.status = 'broken';
+      throw new Error('SSH connection failed: ' + error.message, { cause: error });
+    } finally {
+      c.connectAbort = null;
     }
+  }
+  async closeClient(c) {
+    const transport = c.transport;
+    if (!transport) return;
+    transport.client.destroy();
+    await transport.closed;
   }
   quota(owner) {
     const jobs = [...this.jobs.values()].filter((j) => j.owner === owner);
@@ -448,7 +373,7 @@ export class SshManager {
     this.assertOwner(owner);
     return {
       quota: this.quota(owner),
-      hosts: discoverAliases(this.config.sshConfigPath).filter((host) => this.config.allowed?.has(host)),
+      hosts: discoverAliases(this.sshConfigPath).filter((host) => this.config.allowed?.has(host)),
       allowDynamicHosts: false,
       connections: [...this.connections.values()]
         .filter((c) => c.owner === owner && c.status !== 'closed')
@@ -472,15 +397,20 @@ export class SshManager {
     if (c.reconnecting || c.closing) throw new Error('Connection is closing or reconnecting');
     if ((c.active || c.queue.length) && !force)
       throw new Error('Connection has active jobs; cancel them first or use force');
-    c.closing = true;
+    return this.closeConnection(c);
+  }
+  closeConnection(c) {
+    if (c.closing) return c.closing;
+    c.closing = this.finishConnection(c);
+    return c.closing;
+  }
+  async finishConnection(c) {
+    c.connectAbort?.abort(new Error('Connection disposed'));
     for (const ticket of c.queue) ticket.wake?.();
     for (const j of this.jobs.values())
       if (j.c === c && j.status === 'running') this.stopJob(j, 'connection closed');
     await c.connecting?.catch(() => {});
-    if (c.master) {
-      c.master.kill('SIGTERM');
-      await c.master.done;
-    }
+    await this.closeClient(c);
     await Promise.all([...this.jobs.values()].filter((j) => j.c === c).map((j) => j.done));
     c.status = 'closed';
     return this.view(c);
@@ -592,50 +522,10 @@ export class SshManager {
     this.jobs.set(j.id, j);
     this.unreserveJob(owner);
     reservation.active = false;
-    // ProxyCommand=false makes a lost mux fail closed rather than silently opening a fresh connection.
-    j.child = launch(this.ssh, [
-      ...this.base(c),
-      '-o',
-      'ControlMaster=no',
-      '-o',
-      'ControlPersist=no',
-      '-o',
-      'ProxyCommand=/bin/false',
-      '-o',
-      'ProxyJump=none',
-      '-T',
-      c.target.destination,
-      command,
-    ]);
-    for (const stream of ['stdout', 'stderr'])
-      j.child[stream].on('data', (chunk) => {
-        j.firstOutputMs ??= performance.now() - j.started;
-        j[`${stream}FirstOutputMs`] ??= performance.now() - j.started;
-        const size = Math.min(chunk.length, this.logCap - j[`${stream}Bytes`]);
-        if (size > 0) {
-          writeSync(j[`${stream}Fd`], chunk, 0, size, j[`${stream}Bytes`]);
-          j[`${stream}Bytes`] += size;
-        }
-        j[`${stream}Dropped`] += chunk.length - size;
-      });
+    this.startJob(j, command, timeoutMs);
     const abort = () => this.stopJob(j, 'tool call aborted');
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
-    const timer = timeoutMs ? setTimeout(() => this.stopJob(j, 'execution timeout'), timeoutMs) : null;
-    j.done = j.child.done.then((outcome) => {
-      clearTimeout(timer);
-      clearTimeout(j.killTimer);
-      c.active--;
-      c.queue[0]?.wake?.();
-      j.exitCode = outcome.code;
-      j.signal = outcome.signal ?? null;
-      j.error = outcome.error ?? null;
-      j.status = j.cancelReason || outcome.code === 255 || outcome.code === null ? 'unknown' : 'completed';
-      j.durationMs = performance.now() - j.started;
-      if (j.cancelAt !== undefined) j.channelCloseAfterCancelMs = performance.now() - j.cancelAt;
-      // 255 can also be a deliberate remote exit. The next connect checks the
-      // master; do not label a healthy transport broken solely from this code.
-    });
     const waitAt = performance.now();
     try {
       await waitForJob(j, waitMs, signal);
@@ -645,6 +535,86 @@ export class SshManager {
       j.foregroundPending = false;
       signal?.removeEventListener('abort', abort);
     }
+  }
+  startJob(j, command, timeoutMs) {
+    const c = j.c;
+    const transport = c.transport;
+    const timer = timeoutMs ? setTimeout(() => this.stopJob(j, 'execution timeout'), timeoutMs) : null;
+    j.done = new Promise((resolveDone) => {
+      j.finish = ({ code, error }) => {
+        if (j.status !== 'running') return;
+        clearTimeout(timer);
+        clearTimeout(j.cancelTimer);
+        transport.jobs.delete(j);
+        c.active--;
+        c.queue[0]?.wake?.();
+        j.exitCode = Number.isInteger(code) ? code : null;
+        j.error = error ?? null;
+        j.status = j.cancelReason || j.error || j.exitCode === null ? 'unknown' : 'completed';
+        j.durationMs = performance.now() - j.started;
+        if (j.cancelAt !== undefined) j.channelCloseAfterCancelMs = performance.now() - j.cancelAt;
+        j.channel = null;
+        j.finish = null;
+        resolveDone();
+      };
+    });
+    transport.jobs.add(j);
+    try {
+      transport.client.exec(command, { pty: false }, (error, channel) => {
+        if (error) {
+          j.finish?.({ error: error.message });
+          return;
+        }
+        const onChannelError = (error) => {
+          channel.close();
+          j.finish?.({ error: error.message });
+        };
+        channel.on('error', onChannelError);
+        channel.stderr.on('error', onChannelError);
+        if (j.status !== 'running') {
+          channel.resume();
+          channel.stderr.resume();
+          channel.close();
+          return;
+        }
+        j.channel = channel;
+        j.remoteStartConfirmed = true;
+        let closedStreams = 0;
+        let exitCode;
+        const finishStream = () => {
+          if (++closedStreams === 2) j.finish?.({ code: exitCode, error: transport.closeError });
+        };
+        channel.once('close', (code) => {
+          exitCode = code;
+          finishStream();
+        });
+        channel.stderr.once('close', finishStream);
+        channel.on('data', (chunk) => this.writeOutput(j, 'stdout', chunk));
+        channel.stderr.on('data', (chunk) => this.writeOutput(j, 'stderr', chunk));
+        if (j.cancelReason) channel.close();
+        else channel.end();
+      });
+    } catch (error) {
+      j.finish?.({ error: error.message });
+    }
+  }
+  writeOutput(j, stream, chunk) {
+    if (j.status !== 'running') return;
+    j.firstOutputMs ??= performance.now() - j.started;
+    j[`${stream}FirstOutputMs`] ??= performance.now() - j.started;
+    const size = Math.min(chunk.length, this.logCap - j[`${stream}Bytes`]);
+    try {
+      if (size > 0) {
+        const written = writeSync(j[`${stream}Fd`], chunk, 0, size, j[`${stream}Bytes`]);
+        j[`${stream}Bytes`] += written;
+        if (written !== size) throw new Error('Incomplete write to retained log');
+      }
+    } catch (error) {
+      j.channel?.close();
+      j.finish({ error: error.message });
+      return;
+    }
+    j[`${stream}Dropped`] += chunk.length - size;
   }
   ownedJob(owner, jobId) {
     this.assertOwner(owner);
@@ -665,11 +635,7 @@ export class SshManager {
       generation: j.generation,
       exitCode: j.exitCode ?? null,
       exitCodeSource:
-        j.cancelReason || j.exitCode === null || j.exitCode === undefined
-          ? 'unknown'
-          : j.exitCode === 255
-            ? 'ambiguous-ssh-or-remote'
-            : 'remote-command',
+        j.cancelReason || !Number.isInteger(j.exitCode) ? 'unknown' : 'remote-command',
       durationMs: j.durationMs ?? now - j.started,
       cancelReason: j.cancelReason ?? null,
       cancelScope: j.cancelReason ? 'channel' : null,
@@ -687,7 +653,7 @@ export class SshManager {
         foregroundWaitMs: j.foregroundWaitMs ?? null,
         executionMs: j.durationMs ?? now - j.started,
         elapsedSinceRequestMs: now - j.requestedAt,
-        remoteStartConfirmed: null,
+        remoteStartConfirmed: j.remoteStartConfirmed ?? null,
         channelCloseAfterCancelMs: j.channelCloseAfterCancelMs ?? null,
       },
     };
@@ -724,7 +690,7 @@ export class SshManager {
         const path = join(this.root, `${j.id}.export.${stream}`);
         const fd = openSync(
           path,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+          constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
           0o600,
         );
         try {
@@ -798,14 +764,10 @@ export class SshManager {
     if (j.status !== 'running' || j.cancelReason) return;
     j.cancelReason = reason;
     j.cancelAt = performance.now();
-    j.child.kill('SIGTERM');
-    j.killTimer = setTimeout(() => {
-      j.child.kill('SIGKILL');
-      // The mux master may still hold output FDs for remote descendants. Do not
-      // let those descriptors keep local cancellation pending indefinitely.
-      j.child.stdout.destroy();
-      j.child.stderr.destroy();
-    }, 1000);
+    // A peer can withhold CHANNEL_CLOSE. Finish local cancellation without
+    // dropping the shared transport or sending a process signal.
+    j.cancelTimer = setTimeout(() => j.finish?.({}), 1000);
+    j.channel?.close();
   }
   async cancel(owner, jobId) {
     const j = this.ownedJob(owner, jobId);
@@ -823,9 +785,8 @@ export class SshManager {
     const connections = [...this.connections.values()].filter(
       (c) => c.owner === owner && c.status !== 'closed',
     );
-    // Start disconnects before marking the owner closed; disconnect checks ownership.
-    const pending = connections.map((c) => this.disconnect(owner, c.id, true));
     this.closedSessions.add(owner);
+    const pending = connections.map((c) => this.closeConnection(c));
     await Promise.allSettled(pending);
     for (const [key, j] of this.jobs)
       if (j.owner === owner) {
@@ -843,7 +804,7 @@ export class SshManager {
     await Promise.all(pending);
     this.closed = true;
     const root = resolve(this.root);
-    if (dirname(root) !== resolve(tmpdir()) || !root.split('/').at(-1).startsWith('sshtk-'))
+    if (dirname(root) !== resolve(tmpdir()) || !basename(root).startsWith('sshtk-'))
       throw new Error('Unsafe runtime directory cleanup');
     rmSync(root, { recursive: true, force: true });
   }

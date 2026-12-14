@@ -38,7 +38,7 @@ export function createSshTools(manager) {
 
   register(
     'ssh_connections',
-    'List approved SSH aliases, connections, channel availability, queued requests and retained jobs. Connect with host or connectionId. Reconnect or disconnect with connectionId only. Idle masters persist until disconnect or server exit.',
+    'List approved SSH aliases, connections, channel availability, queued requests and retained jobs. Connect with host or connectionId. Reconnect or disconnect with connectionId only. Idle connections persist until disconnect or server exit.',
     {
       action: { type: 'string', enum: ['list', 'connect', 'disconnect', 'reconnect'] },
       host,
