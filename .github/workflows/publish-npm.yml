@@ -1,5 +1,5 @@
 name: Publish sshtk to npm
-run-name: Publish sshtk@${{ inputs.version }} to npm
+run-name: Publish @starxer/sshtk@${{ inputs.version }} to npm
 on:
   workflow_dispatch:
     inputs:
@@ -40,7 +40,7 @@ jobs:
           node <<'NODE'
           const assert = require('node:assert/strict');
           const pkg = require('./package.json');
-          assert.equal(pkg.name, 'sshtk');
+          assert.equal(pkg.name, '@starxer/sshtk');
           assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
           assert.equal(pkg.version, process.env.VERSION);
           assert.equal(pkg.publishConfig.registry, process.env.NPM_CONFIG_REGISTRY);
@@ -55,11 +55,11 @@ jobs:
           const assert = require('node:assert/strict');
           const [pack] = require(process.env.RUNNER_TEMP + '/pack.json');
           const pkg = require('./package.json');
-          assert.equal(pack.id, `sshtk@${process.env.VERSION}`);
+          assert.equal(pack.id, `@starxer/sshtk@${process.env.VERSION}`);
           assert.deepEqual(pack.files.map(f => f.path).sort(), [...pkg.files, 'LICENSE', 'README.md', 'package.json'].sort());
           console.log(pack.id, pack.integrity);
           NODE
-          archive="sshtk-$VERSION.tgz"
+          archive="starxer-sshtk-$VERSION.tgz"
           tar -tzf "$archive"
           sha512sum "$archive"
           npm install --prefix "$RUNNER_TEMP/smoke" --ignore-scripts --no-audit --no-fund "./$archive"
@@ -72,4 +72,4 @@ jobs:
           test -n "$NODE_AUTH_TOKEN"
           export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/sshtk-publish.npmrc"
           printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-          npm publish "./sshtk-$VERSION.tgz" --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
+          npm publish "./starxer-sshtk-$VERSION.tgz" --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/

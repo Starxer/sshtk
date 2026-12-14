@@ -1,5 +1,5 @@
 {
-  "name": "sshtk",
+  "name": "@starxer/sshtk",
   "version": "0.6.1",
   "description": "Cross-platform stdio MCP server for persistent SSH connections and bounded background jobs",
   "author": "Starxer",
