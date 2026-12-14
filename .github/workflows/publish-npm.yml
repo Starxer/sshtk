@@ -22,6 +22,9 @@ concurrency:
 jobs:
   publish:
     if: github.ref == 'refs/heads/main' && github.sha == inputs.commit
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -65,11 +68,6 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/smoke" --ignore-scripts --no-audit --no-fund "./$archive"
           test "$("$RUNNER_TEMP/smoke/node_modules/.bin/sshtk" --version)" = "$VERSION"
           git diff --exit-code HEAD
-      - name: Publish verified tarball to the public npm registry
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GEM12_SSHTK }}
+      - name: Publish verified tarball via npm trusted publishing (OIDC)
         run: |
-          test -n "$NODE_AUTH_TOKEN"
-          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/sshtk-publish.npmrc"
-          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-          npm publish "./starxer-sshtk-$VERSION.tgz" --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
+          npm publish "./starxer-sshtk-$VERSION.tgz" --ignore-scripts --access public --tag latest --provenance --registry=https://registry.npmjs.org/
