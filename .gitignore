@@ -13,3 +13,7 @@ known_hosts*
 *.sock
 coverage/
 .DS_Store
+
+# Local agent instructions (any directory, case-insensitive)
+[Aa][Gg][Ee][Nn][Tt].[Mm][Dd]
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
