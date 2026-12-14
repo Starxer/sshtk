@@ -1,0 +1,75 @@
+name: Publish sshtk to npm
+run-name: Publish sshtk@${{ inputs.version }} to npm
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact stable version from package.json (without v)'
+        required: true
+        type: string
+      commit:
+        description: 'Full reviewed main commit SHA'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ inputs.version }}
+      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check package identity and requested version
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const pkg = require('./package.json');
+          assert.equal(pkg.name, 'sshtk');
+          assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
+          assert.equal(pkg.version, process.env.VERSION);
+          assert.equal(pkg.publishConfig.registry, process.env.NPM_CONFIG_REGISTRY);
+          assert.equal(pkg.publishConfig.access, 'public');
+          NODE
+      - name: Test and verify the exact archive before publishing
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm pack --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const [pack] = require(process.env.RUNNER_TEMP + '/pack.json');
+          const pkg = require('./package.json');
+          assert.equal(pack.id, `sshtk@${process.env.VERSION}`);
+          assert.deepEqual(pack.files.map(f => f.path).sort(), [...pkg.files, 'LICENSE', 'README.md', 'package.json'].sort());
+          console.log(pack.id, pack.integrity);
+          NODE
+          archive="sshtk-$VERSION.tgz"
+          tar -tzf "$archive"
+          sha512sum "$archive"
+          npm install --prefix "$RUNNER_TEMP/smoke" --ignore-scripts --no-audit --no-fund "./$archive"
+          test "$("$RUNNER_TEMP/smoke/node_modules/.bin/sshtk" --version)" = "$VERSION"
+          git diff --exit-code HEAD
+      - name: Publish verified tarball to the public npm registry
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GEM12_SSHTK }}
+        run: |
+          test -n "$NODE_AUTH_TOKEN"
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/sshtk-publish.npmrc"
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          npm publish "./sshtk-$VERSION.tgz" --ignore-scripts --access public --tag latest --registry=https://registry.npmjs.org/
