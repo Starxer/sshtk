@@ -397,17 +397,25 @@ test('dynamic budgets, completeness and unread history', async () => {
 });
 test('UTF-8 pagination preserves Chinese and emoji', async () => {
   const expected = '中文😀'.repeat(100);
-  let page = await manager.exec('utf8', {
+  const { jobId } = await manager.exec('utf8', {
     host: 'fixture',
     command: `printf '%s' '${expected}'`,
-    waitMs: 2000,
-    outputLimitBytes: 256,
+    waitMs: 0,
   });
-  let output = page.stdout;
-  while (page.hasMoreOutput) {
+  // hasMoreOutput only describes retained bytes, not whether the job is done.
+  // Wait for completion, then read from byte zero even if exec returned data.
+  let page = await manager.jobOutput('utf8', { jobId, waitMs: 30000, outputLimitBytes: 256 });
+  assert.equal(page.status, 'completed', `UTF-8 job ${jobId}: ${page.status}, ${page.error ?? page.stderr}`);
+  assert.equal(page.exitCode, 0, page.stderr);
+  assert.equal(page.hasMoreOutput, true);
+  let output = '';
+  for (;;) {
     assert.equal(page.output.stdout.decodingLossy, false);
-    page = manager.output('utf8', { jobId: page.jobId, cursor: page.nextCursor, outputLimitBytes: 256 });
+    assert.ok(page.output.stdout.returnedBytes > 0 && page.output.stdout.returnedBytes <= 256);
     output += page.stdout;
+    assert.equal(page.nextCursor.stdout, Buffer.byteLength(output));
+    if (!page.hasMoreOutput) break;
+    page = manager.output('utf8', { jobId, cursor: page.nextCursor, outputLimitBytes: 256 });
   }
   assert.equal(output, expected);
   assert.equal(page.outputComplete, true);
@@ -418,7 +426,10 @@ test('UTF-8 pagination preserves Chinese and emoji', async () => {
   });
   assert.equal(split.stdout, '');
   assert.equal(split.nextCursor.stdout, 0);
-  const end = await manager.jobOutput('utf8', { jobId: split.jobId, cursor: split.nextCursor, waitMs: 2000 });
+  const end = await manager.jobOutput('utf8', { jobId: split.jobId, cursor: split.nextCursor, waitMs: 30000 });
+  assert.equal(end.status, 'completed', `Split UTF-8 job ${split.jobId}: ${end.status}, ${end.error ?? end.stderr}`);
+  assert.equal(end.exitCode, 0, end.stderr);
+  assert.equal(end.outputComplete, true);
   assert.equal(end.stdout, '中');
   assert.equal(end.output.stdout.decodingLossy, false);
 });
