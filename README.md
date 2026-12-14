@@ -10,7 +10,7 @@ Use Node.js 22+ on Windows, Linux or macOS. The MCP host needs no system SSH exe
 npm ci --ignore-scripts
 npm test                   # optional; see test requirements below
 npm pack --ignore-scripts
-npm install -g --ignore-scripts ./sshtk-0.5.0.tgz
+npm install -g --ignore-scripts ./sshtk-0.6.0.tgz
 sshtk --version
 sshtk --help
 ```
