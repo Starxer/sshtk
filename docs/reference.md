@@ -11,12 +11,12 @@ Use Node.js 22+ on Windows, Linux or macOS. The MCP host needs no system SSH exe
 For a published version, install the CLI once and verify it outside your MCP session:
 
 ```sh
-npm install -g --ignore-scripts @starxer/sshtk@0.7.0
+npm install -g --ignore-scripts @starxer/sshtk
 sshtk --version
 sshtk --help
 ```
 
-Alternatively, to run a pinned version without a global install, use `"command": "npx"` and `"args": ["--yes", "--ignore-scripts", "@starxer/sshtk@0.7.0"]` in the client example below. The first launch may need network access. In Windows PowerShell you can use `npm.cmd` and `npx.cmd`.
+Alternatively, to run without a global install, use `"command": "npx"` and `"args": ["--yes", "--ignore-scripts", "@starxer/sshtk"]` in the client example below. The first launch may need network access. In Windows PowerShell you can use `npm.cmd` and `npx.cmd`.
 
 ### From source
 
@@ -25,8 +25,7 @@ For an unpublished version or a local build, use a trusted checkout of [Starxer/
 ```sh
 npm ci --ignore-scripts
 npm test
-npm pack --ignore-scripts
-npm install -g --ignore-scripts ./starxer-sshtk-0.7.0.tgz
+npm install -g --ignore-scripts .
 ```
 
 To run directly after `npm ci`, use `"command": "node"` and `"args": ["D:/projects/sshtk/src/server.js"]`, substituting the absolute script path on your machine. Do not use `npm start` for MCP: stdout is reserved for protocol messages. See the [MIT License](https://github.com/Starxer/sshtk/blob/main/LICENSE).

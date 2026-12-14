@@ -17,7 +17,7 @@ Replace `devbox` with a literal alias from `~/.ssh/config`. Pin host keys and co
   "mcpServers": {
     "sshtk": {
       "command": "npx",
-      "args": ["--yes", "--ignore-scripts", "@starxer/sshtk@0.7.0"],
+      "args": ["--yes", "--ignore-scripts", "@starxer/sshtk"],
       "env": { "SSHTK_MCP_HOSTS": "devbox" }
     }
   }
