@@ -73,7 +73,9 @@ export function createSshTools(manager) {
     {
       host,
       connectionId,
-      command: string('Remote shell command, at most 4096 characters. No implicit set -e.'),
+      command: string(
+        `Remote sh command or multiline script, up to ${manager.limits.maxCommandBytes} UTF-8 bytes. Long scripts use buffered SSH stdin. No interactive input or implicit set -e.`,
+      ),
       cwd: string('Remote working directory for this command only.'),
       env: {
         type: 'object',
@@ -103,7 +105,7 @@ export function createSshTools(manager) {
 
   register(
     'ssh_job_output',
-    'Read job status and bounded stdout/stderr. Follow nextCursor while hasMoreOutput. Check outputComplete and droppedBytes. Unknown status does not imply that it is safe to retry.',
+    'Read job status and bounded stdout/stderr. Follow nextCursor while hasMoreOutput. Check outputComplete, droppedBytes and lossReason. Unknown status does not imply that it is safe to retry.',
     {
       jobId,
       cursor,

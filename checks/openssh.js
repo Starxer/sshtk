@@ -5,7 +5,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { SshManager, remoteCommand } from '../src/manager.js';
+import { SshManager, prepareCommand } from '../src/manager.js';
 const approved = new Set(['fixture', 'viajump']);
 let root, daemon, manager, port;
 const command = (...args) => execFileSync(args[0], args.slice(1), { encoding: 'utf8' });
@@ -71,14 +71,14 @@ test('remote cwd failure cannot fall through when env is supplied', () => {
     'sh',
     [
       '-c',
-      remoteCommand({ command: 'printf SHOULD_NOT_RUN', cwd: '/sshtk-nonexistent', env: { X: 'value' } }),
+      prepareCommand({ command: 'printf SHOULD_NOT_RUN', cwd: '/sshtk-nonexistent', env: { X: 'value' } }).remote,
     ],
     { encoding: 'utf8' },
   );
   assert.notEqual(result.status, 0);
   assert.equal(result.stdout, '');
   assert.equal(
-    command('sh', '-c', remoteCommand({ command: 'printf "%s" "$X"', env: { X: "a'b ; $(false)" } })),
+    command('sh', '-c', prepareCommand({ command: 'printf "%s" "$X"', env: { X: "a'b ; $(false)" } }).remote),
     "a'b ; $(false)",
   );
 });
@@ -119,4 +119,19 @@ test('native jump connection works', async () => {
   });
   assert.equal(result.stdout, 'jump-ok');
   assert.equal(result.exitCode, 0);
+});
+
+test('SSH2 streams the full script through OpenSSH ProxyJump without leaking stdin', async () => {
+  const first = await manager.exec('jump-session', { host: 'viajump', command: 'printf first' });
+  const content = `#${'中'.repeat(174700)}\nif read -r line; then exit 42; fi\nprintf '%s' "$X"; exit 7\n`;
+  const command = content.padEnd(content.length + 524288 - Buffer.byteLength(content), '\n');
+  const result = await manager.exec('jump-session', {
+    connectionId: first.connectionId, command, cwd: root, env: { X: "it' s here" },
+  });
+  assert.equal(result.commandBytes, 524288);
+  assert.equal(result.commandTransport, 'stdin');
+  assert.equal(result.exitCode, 7, result.stderr);
+  assert.equal(result.stdout, "it' s here");
+  assert.equal(result.connectionReused, true);
+  assert.equal(result.generation, first.generation);
 });

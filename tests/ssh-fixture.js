@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import ssh2 from 'ssh2';
 
-export const fixtureShell = process.env.SSHTK_TEST_SHELL || (process.platform === 'win32' ? null : 'sh');
+export const fixtureShell = process.env.SSHTK_TEST_SHELL ?? (process.platform === 'win32' ? null : 'sh');
 
 function key() {
   return generateKeyPairSync('rsa', {
@@ -22,9 +22,11 @@ function runFixtureCommand(channel, command, quote) {
     return;
   }
   if (fixtureShell) {
-    const child = spawn(fixtureShell, ['-s']);
+    // Keep the SSH exec request separate from the channel's stdin. The
+    // short receiver fits the Windows process command line, unlike its input.
+    const child = spawn(fixtureShell, ['-c', command]);
     child.stdin.on('error', () => {});
-    child.stdin.end(command + '\n');
+    channel.pipe(child.stdin);
     child.stdout.pipe(channel, { end: false });
     child.stderr.pipe(channel.stderr, { end: false });
     child.once('close', (code) => {
@@ -41,6 +43,21 @@ function runFixtureCommand(channel, command, quote) {
   if (!command.startsWith(wrapper)) throw new Error(`Unexpected command wrapper ${command}`);
   const script = command.slice(wrapper.length + 1, -1).replaceAll("'\\''", "'");
   if (wrapper + quote(script) !== command) throw new Error(`Invalid command quoting ${command}`);
+  if (script.startsWith('unset __sshtk_script\n')) {
+    // No local shell: exercise real channel framing and the byte count.
+    const chunks = [];
+    channel.on('data', chunk => chunks.push(chunk));
+    channel.once('end', () => {
+      const input = Buffer.concat(chunks);
+      if (!script.includes(`-eq ${input.length} ]`)) {
+        channel.exit(125);
+        channel.end();
+        return;
+      }
+      runFixtureCommand(channel, wrapper + quote(input.toString('utf8').trimStart()), quote);
+    });
+    return;
+  }
   const steps = script.split('; ');
   let timer;
   let exitCode = 0;

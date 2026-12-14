@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { localConfig } from './config.js';
 import { randomUUID } from 'node:crypto';
 import Ajv from 'ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -14,23 +14,6 @@ import {
 import { createSshTools } from './tools.js';
 import { discoverAliases, SshManager } from './manager.js';
 
-function localConfig(env) {
-  const hosts = (env.SSHTK_MCP_HOSTS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (!hosts.length || hosts.some((host) => !/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(host))) {
-    throw new Error('Set SSHTK_MCP_HOSTS to a comma-separated list of approved local SSH aliases');
-  }
-  const sshConfigPath = env.SSHTK_MCP_SSH_CONFIG || undefined;
-  if (sshConfigPath && !isAbsolute(sshConfigPath))
-    throw new Error('SSHTK_MCP_SSH_CONFIG must be an absolute path');
-  const localAliases = new Set(discoverAliases(sshConfigPath));
-  if (hosts.some((host) => !localAliases.has(host)))
-    throw new Error('Every SSHTK_MCP_HOSTS entry must be a literal alias in the local SSH configuration');
-  return { allowed: new Set(hosts), sshConfigPath };
-}
-
 async function main() {
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const args = process.argv.slice(2);
@@ -38,14 +21,20 @@ async function main() {
     console.log(
       ['--version', '-v'].includes(args[0])
         ? version
-        : 'sshtk — OpenSSH MCP server (stdio)\nUsage: sshtk [--help | --version]\nRequired: SSHTK_MCP_HOSTS=alias1,alias2\nOptional: SSHTK_MCP_SSH_CONFIG=/absolute/path/to/config',
+        : 'sshtk — SSH2 MCP server (stdio)\nUsage: sshtk [--config /absolute/path.json | --help | --version]\nSet SSHTK_MCP_CONFIG or --config for JSON settings.\nApproved aliases: SSHTK_MCP_HOSTS=alias1,alias2 or config.hosts\nOptional: SSHTK_MCP_SSH_CONFIG=/absolute/path/to/config',
     );
     return;
   }
-  if (args.length) throw new Error('Unknown argument. Use sshtk --help');
-  const config = localConfig(process.env);
+  if (args.length && (args.length !== 2 || args[0] !== '--config'))
+    throw new Error('Expected --config /absolute/path.json. Use sshtk --help');
+  const config = localConfig(process.env, args[1]);
+  const localAliases = new Set(discoverAliases(config.sshConfigPath));
+  if ([...config.allowed].some((host) => !localAliases.has(host)))
+    throw new Error('Every approved host must be a literal alias in the local SSH configuration');
   const server = new Server({ name: 'sshtk', version }, { capabilities: { tools: {} } });
-  const transport = new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: 1024 * 1024 });
+  const transport = new StdioServerTransport(process.stdin, process.stdout, {
+    maxBufferSize: 8 * 1024 * 1024,
+  });
   const manager = new SshManager(config);
   const owner = `mcp-${randomUUID()}`; // A private owner for this single-client process.
   const ajv = new Ajv({ ownProperties: true });
@@ -100,6 +89,9 @@ async function main() {
           'executionMayHaveStarted',
           'retrySafe',
           'queueTimeoutMs',
+          'commandBytes',
+          'maxCommandBytes',
+          'requiredBytes',
           'connectionId',
         ]) {
           if (error[key] !== undefined) result[key] = error[key];

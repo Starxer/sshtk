@@ -13,7 +13,7 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import ssh2 from 'ssh2';
 const packageRoot = process.env.SSHTK_TEST_PACKAGE_DIR || fileURLToPath(new URL('../', import.meta.url));
-const { SshManager, remoteCommand, quote } = await import(pathToFileURL(join(packageRoot, 'src/manager.js')).href);
+const { SshManager, prepareCommand, quote } = await import(pathToFileURL(join(packageRoot, 'src/manager.js')).href);
 const approved = new Set(['fixture', 'viajump']);
 let root, fixture, manager;
 const command = (...args) => execFileSync(args[0], args.slice(1), { encoding: 'utf8' });
@@ -36,7 +36,7 @@ after(async () => {
   }
 });
 test('remote cwd failure cannot fall through when env is supplied', () => {
-  assert.equal(remoteCommand({ command: 'true', cwd: '/no path', env: { X: 'a b' } }),
+  assert.equal(prepareCommand({ command: 'true', cwd: '/no path', env: { X: 'a b' } }).remote,
     "cd -- '/no path' && { export X='a b'; exec sh -c 'true'; }");
   assert.equal(quote("a'b"), "'a'\\''b'");
   if (!fixtureShell) return;
@@ -44,17 +44,189 @@ test('remote cwd failure cannot fall through when env is supplied', () => {
     fixtureShell,
     [
       '-c',
-      remoteCommand({ command: 'printf SHOULD_NOT_RUN', cwd: '/sshtk-nonexistent', env: { X: 'value' } }),
+      prepareCommand({ command: 'printf SHOULD_NOT_RUN', cwd: '/sshtk-nonexistent', env: { X: 'value' } }).remote,
     ],
     { encoding: 'utf8' },
   );
   assert.notEqual(result.status, 0);
   assert.equal(result.stdout, '');
   assert.equal(
-    command(fixtureShell, '-c', remoteCommand({ command: 'printf "%s" "$X"', env: { X: "a'b ; $(false)" } })),
+    command(fixtureShell, '-c', prepareCommand({ command: 'printf "%s" "$X"', env: { X: "a'b ; $(false)" } }).remote),
     "a'b ; $(false)",
   );
 });
+test('UTF-8 byte limits apply before dispatch and large scripts are buffered before execution', async () => {
+  const m = new SshManager({
+    allowed: approved,
+    sshConfigPath: join(root, 'ssh_config'),
+    maxCommandBytes: 524288,
+  });
+  try {
+    const over = '中'.repeat(174763);
+    await assert.rejects(
+      m.exec('scripts', { host: 'fixture', command: over }),
+      (e) =>
+        e.code === 'SSH_COMMAND_TOO_LARGE' &&
+        e.commandBytes === 524289 &&
+        e.maxCommandBytes === 524288 &&
+        !e.executionMayHaveStarted,
+    );
+    assert.equal(m.list('scripts').connections.length, 0);
+    assert.equal(m.quota('scripts').reserved, 0);
+    assert.throws(() => prepareCommand({ command: 'ok\0bad' }), /Invalid command/);
+    assert.throws(() => prepareCommand({ command: '\ud800' }), /Invalid command/);
+    assert.throws(() => prepareCommand({ command: 'true', env: { X: 'a'.repeat(32768) } }),
+      { code: 'SSH_WRAPPER_TOO_LARGE', executionMayHaveStarted: false });
+    assert.equal(prepareCommand({command: '#' + "'".repeat(9000)}).transport, 'stdin');
+    const short = await m.exec('scripts', {
+      host: 'fixture',
+      command: 'printf ' + 'a'.repeat(6000),
+    });
+    assert.equal(short.stdout, 'a'.repeat(6000));
+    assert.equal(short.commandTransport, 'exec');
+    if (!fixtureShell) return;
+    const script = `printf 'start:'\n#${'脚本😀'.repeat(5000)}\nif read -r x; then exit 42; fi\ncat <<'END'\nhello ' world\nEND\nprintf '%s:%s' "$X" "$PWD"\nexit 7\n\n`;
+    const args = { connectionId: short.connectionId, command: script, cwd: '/', env: { X: "a'b; $HOME" } };
+    const prepared = prepareCommand(args);
+    assert.equal(prepared.transport, 'stdin');
+    for (const partial of [script.slice(0, 25), script.slice(0, -1)]) {
+      const result = spawnSync(fixtureShell, ['-c', prepared.remote], { input: partial, encoding: 'utf8' });
+      assert.equal(result.status, 125);
+      assert.equal(result.stdout, '');
+    }
+    const long = await m.exec('scripts', args);
+    assert.equal(long.commandTransport, 'stdin');
+    assert.equal(long.connectionReused, true);
+    assert.equal(long.exitCode, 7, long.stderr);
+    assert.equal(long.stdout, `start:hello ' world\na'b; $HOME:/`);
+    const prefix = 'printf exact\n#';
+    const exact = await m.exec('scripts', {
+      host: 'fixture',
+      command: prefix + 'x'.repeat(524288 - prefix.length),
+      waitMs: 0,
+    });
+    const end = await m.jobOutput('scripts', { jobId: exact.jobId, waitMs: 5000 });
+    assert.equal(end.stdout, 'exact', end.stderr);
+    assert.equal(end.commandBytes, 524288);
+    assert.equal(end.exitCode, 0);
+    const failed = await m.exec('scripts', { ...args, cwd: '/sshtk-nonexistent' });
+    assert.notEqual(failed.exitCode, 0);
+    assert.equal(failed.stdout, '');
+  } finally {
+    await m.dispose();
+  }
+});
+
+test('a configured 1 MiB script travels intact over an SSH2 channel', async () => {
+  const m = new SshManager({ allowed: approved, sshConfigPath: join(root, 'ssh_config'), maxCommandBytes: 1048576 });
+  try {
+    const script = 'printf one-mebibyte'.padStart(1048576, ' ');
+    const result = await m.exec('large', { host: 'fixture', command: script });
+    assert.equal(result.commandBytes, 1048576);
+    assert.equal(result.commandTransport, 'stdin');
+    assert.equal(result.stdout, 'one-mebibyte', result.stderr);
+    assert.equal(result.exitCode, 0);
+  } finally {
+    await m.dispose();
+  }
+});
+
+test('a failed local write records loss without closing the SSH channel', () => {
+  const job = { status: 'running', stdoutFd: -1, stdoutBytes: 0, stdoutDropped: 0, started: performance.now() };
+  const previous = manager.quota('one').usedLogBytes;
+  manager.writeOutput(job, 'stdout', Buffer.from('ab'));
+  manager.writeOutput(job, 'stdout', Buffer.from('cd'));
+  assert.equal(job.status, 'running');
+  assert.equal(job.stdoutBytes, 0);
+  assert.equal(job.stdoutDropped, 4);
+  assert.ok(job.stdoutLoss);
+  assert.equal(manager.quota('one').usedLogBytes, previous);
+});
+
+test('process log budget covers both streams, concurrent jobs and replacement snapshots', async () => {
+  const m = new SshManager({
+    allowed: approved,
+    sshConfigPath: join(root, 'ssh_config'),
+    maxTotalLogBytes: 4096,
+    maxLogBytesPerStream: 3072,
+  });
+  try {
+    const run = (command) => m.exec('disk', { host: 'fixture', command });
+    const job = await run('printf %01024d 1');
+    const snapshot = (cursor) => m.output('disk', { jobId: job.jobId, outputMode: 'file', cursor });
+    assert.equal(snapshot().quota.usedLogBytes, 2048);
+    assert.equal(snapshot().quota.usedLogBytes, 2048);
+    const suffix = snapshot({ stdout: 512 });
+    assert.equal(suffix.quota.exportedLogBytes, 512);
+    assert.equal(suffix.quota.usedLogBytes, 1536);
+    const others = await Promise.all([run('printf %02000d 2 >&2'), run('printf %02000d 3')]);
+    assert.equal(m.quota('disk').usedLogBytes, 4096);
+    assert.equal(m.quota('disk').remainingLogBytes, 0);
+    assert.equal(
+      others.reduce((n, o) => n + o.output.stdout.droppedBytes + o.output.stderr.droppedBytes, 0),
+      1440,
+    );
+    assert.ok(
+      others.some((o) => Object.values(o.output).some((stream) => stream.lossReason === 'total-limit')),
+    );
+    assert.throws(
+      () => snapshot(),
+      (e) => e.code === 'SSH_LOG_QUOTA' && e.requiredBytes === 1024,
+    );
+    assert.equal(statSync(suffix.files.stdout.path).size, 512);
+    const released = m.releaseJobs('disk', { jobIds: [job.jobId], confirmDiscard: true });
+    assert.equal(released.quota.remainingLogBytes, 1536);
+    assert.equal(released.quota.exportedLogBytes, 0);
+    m.releaseJobs('disk', { jobIds: others.map((o) => o.jobId), confirmDiscard: true });
+    assert.equal(m.quota('disk').usedLogBytes, 0);
+    const stream = await run('printf %04000d 0');
+    assert.equal(stream.output.stdout.lossReason, 'stream-limit');
+    assert.equal(stream.quota.remainingLogBytes, 1024);
+    const live = await m.exec('disk', {
+      host: 'fixture',
+      command: 'printf %02048d 1; sleep 1; printf tail',
+      waitMs: 0,
+    });
+    const partial = await m.jobOutput('disk', { jobId: live.jobId, waitMs: 600 });
+    assert.equal(partial.output.stdout.droppedBytes, 1024);
+    m.releaseJobs('disk', { jobIds: [stream.jobId], confirmDiscard: true });
+    const end = await m.jobOutput('disk', { jobId: live.jobId, waitMs: 3000 });
+    assert.equal(end.output.stdout.droppedBytes, 1028);
+    assert.equal(end.output.stdout.retainedBytes, 1024);
+    assert.equal(end.outputComplete, false);
+  } finally {
+    await m.dispose();
+  }
+});
+
+test('config validates keys, paths and numeric bounds; explicit host env replaces the approved list', async () => {
+  const { localConfig } = await import(pathToFileURL(join(packageRoot, 'src/config.js')).href);
+  const file = join(root, 'policy.json');
+  const save = (options) => writeFileSync(file, JSON.stringify({ hosts: ['fixture'], ...options }));
+  save({ maxJobs: 12, maxConnections: 2, maxChannelsPerConnection: 2 });
+  const config = localConfig({ SSHTK_MCP_CONFIG: file, SSHTK_MCP_HOSTS: 'viajump' });
+  assert.deepEqual([...config.allowed], ['viajump']);
+  assert.equal(config.maxJobs, 12);
+  assert.equal(config.maxConnections, 2);
+  assert.throws(() => localConfig({ SSHTK_MCP_HOSTS: '' }, file), /approved/);
+  assert.throws(() => localConfig({}, 'relative.json'), /absolute/);
+  for (const bad of [
+    { maxCommandBytes: 0 },
+    { maxTotalLogBytes: null },
+    { maxJobs: 1.2 },
+    { extra: true },
+    { hosts: ['*'] },
+    { sshConfigPath: 'relative' },
+  ]) {
+    save(bad);
+    assert.throws(() => localConfig({}, file));
+  }
+  writeFileSync(file, ' '.repeat(65537));
+  assert.throws(() => localConfig({}, file), /64 KiB/);
+  writeFileSync(file, '{');
+  assert.throws(() => localConfig({}, file), /Invalid MCP config JSON/);
+});
+
 test('IdentitiesOnly can authenticate via agent with only a public key file', async (t) => {
   const key = ssh2.utils.parseKey(readFileSync(join(root, 'client')));
   const publicKey = join(root, 'agent.pub');
@@ -499,12 +671,12 @@ test(
     assert.equal(noAllowlist.stdout, '');
     assert.match(noAllowlist.stderr, /Set SSHTK_MCP_HOSTS/);
     const clients = [];
-    const start = async () => {
+    const start = async (configFile) => {
       const client = new Client({ name: 'sshtk-integration', version: '1.0.0' });
       const transport = new StdioClientTransport({
         command: process.execPath,
-        args: [entry],
-        env: { SSHTK_MCP_HOSTS: 'fixture,viajump', SSHTK_MCP_SSH_CONFIG: join(root, 'ssh_config') },
+        args: configFile ? [entry, '--config', configFile] : [entry],
+        env: configFile ? { SSHTK_MCP_CONFIG: join(root, 'unused.json') } : { SSHTK_MCP_HOSTS: 'fixture,viajump', SSHTK_MCP_SSH_CONFIG: join(root, 'ssh_config') },
         stderr: 'pipe',
       });
       let errors = '';
@@ -606,7 +778,21 @@ test(
       const saved = await ok(a.call('ssh_job_output', { jobId: next.jobId, outputMode: 'file' }));
       assert.equal(readFileSync(saved.files.stdout.path, 'utf8'), 'second');
       const runtimeRoot = dirname(saved.files.stdout.path);
-      const b = await start();
+      const file = join(root, 'mcp.json');
+      writeFileSync(file, JSON.stringify({
+        hosts: ['fixture'], sshConfigPath: join(root, 'ssh_config'), maxJobs: 3,
+        maxChannelsPerConnection: 2, maxCommandBytes: 524288, maxTotalLogBytes: 2048,
+      }));
+      const b = await start(file);
+      const configured = await ok(b.call('ssh_connections', { action: 'list' }));
+      assert.deepEqual(configured.hosts, ['fixture']);
+      assert.equal(configured.quota.limit, 3);
+      assert.equal(configured.limits.maxChannelsPerConnection, 2);
+      const over = await b.call('ssh_exec', { host: 'fixture', command: 'a'.repeat(524289) });
+      assert.equal(over.structuredContent.code, 'SSH_COMMAND_TOO_LARGE');
+      assert.equal(over.structuredContent.commandBytes, 524289);
+      assert.equal(over.structuredContent.maxCommandBytes, 524288);
+      assert.equal(over.structuredContent.executionMayHaveStarted, false);
       assert.equal((await ok(b.call('ssh_connections', { action: 'list' }))).connections.length, 0);
       const isolated = await b.call('ssh_job_output', { jobId: first.jobId });
       assert.equal(isolated.isError, true);
@@ -624,6 +810,22 @@ test(
       assert.throws(() => process.kill(a.pid, 0), { code: 'ESRCH' });
       assert.equal(a.errors(), '');
       assert.equal((await ok(b.call('ssh_connections', { action: 'list' }))).jobs.length, 0);
+      // The JSON escapes make this request larger than the previous 1 MiB frame limit.
+      const suffix = 'printf ok';
+      const exact = await ok(b.call('ssh_exec', {
+        host: 'fixture', command: '\n'.repeat(524288 - suffix.length) + suffix,
+      }));
+      assert.equal(exact.commandBytes, 524288);
+      assert.equal(exact.commandTransport, 'stdin');
+      assert.equal(exact.stdout, 'ok', exact.stderr);
+      assert.equal(exact.quota.usedLogBytes, 2);
+      assert.equal(exact.quota.maxTotalLogBytes, 2048);
+      const full = await ok(b.call('ssh_exec', { host: 'fixture', command: 'printf %03000d 0' }));
+      assert.equal(full.output.stdout.lossReason, 'total-limit');
+      assert.equal(full.output.stdout.droppedBytes, 954);
+      const refused = await b.call('ssh_job_output', { jobId: full.jobId, outputMode: 'file' });
+      assert.equal(refused.structuredContent.code, 'SSH_LOG_QUOTA');
+      assert.equal(refused.structuredContent.requiredBytes, 2046);
     } finally {
       await Promise.all(clients.map((client) => client.close()));
     }

@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { discoverAliases } from './ssh-config.js';
+import { limits } from './config.js';
 import { connectSSH } from './ssh.js';
 
 export { discoverAliases };
@@ -36,8 +37,43 @@ function text(value, name, pattern) {
   return value;
 }
 export const quote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
-export function remoteCommand(args) {
-  text(args.command, 'command');
+const INLINE_LIMIT = 32 * 1024;
+// Buffer stdin in the remote shell (not a file or an exec argument). A trailing
+// sentinel preserves newlines across command substitution. Never evaluate a
+// prefix when a channel closes early; byte length is checked in the C locale.
+function stdinReceiver(bytes) {
+  return `unset __sshtk_script
+__sshtk_script=$(command -p cat && printf x) || exit 125
+__sshtk_script=\${__sshtk_script%x}
+(LC_ALL=C; [ "\${#__sshtk_script}" -eq ${bytes} ]) || { printf '%s\\n' 'sshtk: incomplete script' >&2; exit 125; }
+exec </dev/null
+eval "unset __sshtk_script
+$__sshtk_script"`;
+}
+
+export function prepareCommand(args, maxCommandBytes = limits({}).maxCommandBytes) {
+  if (
+    typeof args.command !== 'string' ||
+    !args.command ||
+    args.command.includes('\0') ||
+    !args.command.isWellFormed()
+  )
+    throw new Error('Invalid command: expected non-empty Unicode text without NUL');
+  const commandBytes = Buffer.byteLength(args.command);
+  if (commandBytes > maxCommandBytes) {
+    throw Object.assign(
+      new Error(
+        `Command is ${commandBytes} UTF-8 bytes; limit is ${maxCommandBytes}. No command dispatched.`,
+      ),
+      {
+        code: 'SSH_COMMAND_TOO_LARGE',
+        commandBytes,
+        maxCommandBytes,
+        executionMayHaveStarted: false,
+        retrySafe: true,
+      },
+    );
+  }
   let pre = '';
   if (args.cwd !== undefined) text(args.cwd, 'cwd');
   if (args.env !== undefined) {
@@ -46,11 +82,23 @@ export function remoteCommand(args) {
     for (const [key, value] of Object.entries(args.env))
       pre += `export ${text(key, 'environment key', /^[A-Za-z_][A-Za-z0-9_]*$/)}=${quote(typeof value === 'string' && !value.includes('\0') ? value : text(null, 'environment value'))}; `;
   }
-  // Run the user's program as a fresh shell, so comments/exit cannot swallow the wrapper.
-  return args.cwd !== undefined
-    ? `cd -- ${quote(args.cwd)} && { ${pre}exec sh -c ${quote(args.command)}; }`
-    : `${pre}exec sh -c ${quote(args.command)}`;
+  const wrap = (script) => {
+    const body = `${pre}exec sh -c ${quote(script)}`;
+    return args.cwd === undefined ? body : `cd -- ${quote(args.cwd)} && { ${body}; }`;
+  };
+  if (commandBytes <= INLINE_LIMIT) {
+    const remote = wrap(args.command);
+    if (Buffer.byteLength(remote) <= INLINE_LIMIT) return { remote, commandBytes, transport: 'exec' };
+  }
+  const remote = wrap(stdinReceiver(commandBytes));
+  const wrapperBytes = Buffer.byteLength(remote);
+  if (wrapperBytes > INLINE_LIMIT)
+    throw Object.assign(new Error(`Encoded cwd/env and SSH wrapper exceed ${INLINE_LIMIT} bytes`), {
+      code: 'SSH_WRAPPER_TOO_LARGE', requiredBytes: wrapperBytes, executionMayHaveStarted: false, retrySafe: true,
+    });
+  return { remote, commandBytes, transport: 'stdin', input: args.command };
 }
+
 function wait(ms, signal) {
   signal?.throwIfAborted();
   return new Promise((res, rej) => {
@@ -84,7 +132,7 @@ async function waitForConnection(connecting, signal) {
   if (!signal) return connecting;
   signal.throwIfAborted();
   let abort;
-    const aborted = new Promise((_, reject) => {
+  const aborted = new Promise((_, reject) => {
     abort = () => reject(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
   });
@@ -118,6 +166,15 @@ export class SshManager {
   constructor(config = {}) {
     this.config = config;
     this.sshConfigPath = config.sshConfigPath;
+    this.limits = limits({ ...config, maxJobs: config.maxJobs === undefined ? config.maxJobsPerSession : config.maxJobs });
+    this.maxConnections = this.limits.maxConnections;
+    this.maxChannels = this.limits.maxChannelsPerConnection;
+    this.maxJobs = this.limits.maxJobs;
+    this.logCap = this.limits.maxLogBytesPerStream;
+    this.totalCap = this.limits.maxTotalLogBytes;
+    this.maxCommandBytes = this.limits.maxCommandBytes;
+    this.connectSeconds = this.limits.connectTimeoutSeconds;
+    this.diskBytes = 0;
     this.root = mkdtempSync(join(tmpdir(), 'sshtk-'));
     chmodSync(this.root, 0o700);
     this.connections = new Map();
@@ -125,17 +182,6 @@ export class SshManager {
     this.closedSessions = new Set();
     this.closed = false;
     this.reservations = new Map();
-    this.maxConnections = integer(config.maxConnections, 16, 1, 128, 'maxConnections');
-    this.maxChannels = integer(config.maxChannelsPerConnection, 4, 1, 64, 'maxChannelsPerConnection');
-    this.maxJobs = integer(config.maxJobsPerSession, 128, 1, 4096, 'maxJobsPerSession');
-    this.logCap = integer(
-      config.maxLogBytesPerStream,
-      16 * 1024 * 1024,
-      1024,
-      1024 * 1024 * 1024,
-      'maxLogBytesPerStream',
-    );
-    this.connectSeconds = integer(config.connectTimeoutSeconds, 30, 1, 300, 'connectTimeoutSeconds');
   }
   assertOwner(owner) {
     if (!owner || this.closed || this.disposing || this.closedSessions.has(owner))
@@ -306,6 +352,10 @@ export class SshManager {
       completed: jobs.filter((j) => j.status === 'completed').length,
       unknown: jobs.filter((j) => j.status === 'unknown').length,
       releasable: jobs.filter((j) => j.status !== 'running' && !j.readers && !j.foregroundPending).length,
+      maxTotalLogBytes: this.totalCap,
+      usedLogBytes: this.diskBytes,
+      remainingLogBytes: this.totalCap - this.diskBytes,
+      exportedLogBytes: jobs.reduce((sum, j) => sum + j.exported.stdout + j.exported.stderr, 0),
       retainedLogBytes: jobs.reduce((n, j) => n + j.stdoutBytes + j.stderrBytes, 0),
     };
   }
@@ -365,6 +415,13 @@ export class SshManager {
         const file = resolve(this.root, `${j.id}.${suffix}`);
         if (dirname(file) !== resolve(this.root)) throw new Error('Unsafe job cleanup');
         rmSync(file, { force: true });
+        if (suffix === stream) {
+          this.diskBytes -= j[`${stream}Bytes`];
+          j[`${stream}Bytes`] = 0;
+        } else {
+          this.diskBytes -= j.exported[stream];
+          j.exported[stream] = 0;
+        }
       }
     }
     this.jobs.delete(j.id);
@@ -373,6 +430,7 @@ export class SshManager {
     this.assertOwner(owner);
     return {
       quota: this.quota(owner),
+      limits: this.limits,
       hosts: discoverAliases(this.sshConfigPath).filter((host) => this.config.allowed?.has(host)),
       allowDynamicHosts: false,
       connections: [...this.connections.values()]
@@ -416,7 +474,7 @@ export class SshManager {
     return this.view(c);
   }
   async exec(owner, args, signal) {
-    const command = remoteCommand(args);
+    const command = prepareCommand(args, this.maxCommandBytes);
     const waitMs = integer(args.waitMs, 10000, 0, 30000, 'waitMs');
     const queueTimeoutMs = integer(args.queueTimeoutMs, 0, 0, 30000, 'queueTimeoutMs');
     const timeoutMs = integer(args.timeoutMs, 0, 0, 86400000, 'timeoutMs');
@@ -499,6 +557,9 @@ export class SshManager {
       c,
       generation: c.generation,
       status: 'running',
+      commandBytes: command.commandBytes,
+      commandTransport: command.transport,
+      exported: { stdout: 0, stderr: 0 },
       started: performance.now(),
       requestedAt,
       connectionMs,
@@ -560,7 +621,7 @@ export class SshManager {
     });
     transport.jobs.add(j);
     try {
-      transport.client.exec(command, { pty: false }, (error, channel) => {
+      transport.client.exec(command.remote, { pty: false }, (error, channel) => {
         if (error) {
           j.finish?.({ error: error.message });
           return;
@@ -592,7 +653,15 @@ export class SshManager {
         channel.on('data', (chunk) => this.writeOutput(j, 'stdout', chunk));
         channel.stderr.on('data', (chunk) => this.writeOutput(j, 'stderr', chunk));
         if (j.cancelReason) channel.close();
-        else channel.end();
+        else {
+          // The receiver needs EOF to verify the full script before evaluation.
+          // A late write failure is not proof that the script never started.
+          try {
+            channel.end(command.input);
+          } catch (error) {
+            onChannelError(error);
+          }
+        }
       });
     } catch (error) {
       j.finish?.({ error: error.message });
@@ -602,25 +671,94 @@ export class SshManager {
     if (j.status !== 'running') return;
     j.firstOutputMs ??= performance.now() - j.started;
     j[`${stream}FirstOutputMs`] ??= performance.now() - j.started;
-    const size = Math.min(chunk.length, this.logCap - j[`${stream}Bytes`]);
-    try {
-      if (size > 0) {
-        const written = writeSync(j[`${stream}Fd`], chunk, 0, size, j[`${stream}Bytes`]);
-        j[`${stream}Bytes`] += written;
-        if (written !== size) throw new Error('Incomplete write to retained log');
+    // Once bytes are lost, retain only the contiguous prefix. Reclaimed
+    // space must never make a cursor silently jump over a missing range.
+    let stored = 0;
+    if (!j[`${stream}Dropped`]) {
+      const room = this.logCap - j[`${stream}Bytes`];
+      const size = Math.min(chunk.length, room, this.totalCap - this.diskBytes);
+      try {
+        while (stored < size) {
+          const n = writeSync(j[`${stream}Fd`], chunk, stored, size - stored, j[`${stream}Bytes`]);
+          if (!n) throw new Error('No progress writing log');
+          this.diskBytes += n;
+          stored += n;
+          j[`${stream}Bytes`] += n;
+        }
+        if (size < chunk.length) j[`${stream}Loss`] = size === room ? 'stream-limit' : 'total-limit';
+      } catch (error) {
+        j[`${stream}Loss`] = error.code || 'write-error';
       }
-    } catch (error) {
-      j.channel?.close();
-      j.finish({ error: error.message });
-      return;
     }
-    j[`${stream}Dropped`] += chunk.length - size;
+    j[`${stream}Dropped`] += chunk.length - stored;
   }
   ownedJob(owner, jobId) {
     this.assertOwner(owner);
     const j = this.jobs.get(jobId);
     if (!j || j.owner !== owner) throw new Error('Job not found in this Session');
     return j;
+  }
+  exportLogs(j, from, available) {
+    const requiredBytes = available.stdout + available.stderr;
+    const replacing = j.exported.stdout + j.exported.stderr;
+    if (this.diskBytes - replacing + requiredBytes > this.totalCap) {
+      throw Object.assign(
+        new Error('Snapshot exceeds total log quota; use inline output or release saved jobs'),
+        {
+          code: 'SSH_LOG_QUOTA',
+          requiredBytes,
+          quota: this.quota(j.owner),
+        },
+      );
+    }
+    // Preflight both streams before truncating either. Reclaim all old slots
+    // before growing a replacement, even if the larger stream has changed.
+    const fds = {},
+      files = {};
+    try {
+      for (const stream of ['stdout', 'stderr']) {
+        const path = join(this.root, `${j.id}.export.${stream}`);
+        fds[stream] = openSync(
+          path,
+          constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+          0o600,
+        );
+        this.diskBytes -= j.exported[stream];
+        j.exported[stream] = 0;
+        chmodSync(path, 0o600);
+        files[stream] = {
+          path,
+          bytes: available[stream],
+          fromByte: from[stream],
+          toByte: from[stream] + available[stream],
+          snapshot: true,
+        };
+      }
+      const buf = Buffer.alloc(65536);
+      for (const stream of ['stdout', 'stderr']) {
+        while (j.exported[stream] < available[stream]) {
+          const offset = j.exported[stream];
+          const n = readSync(
+            j[`${stream}Fd`],
+            buf,
+            0,
+            Math.min(buf.length, available[stream] - offset),
+            from[stream] + offset,
+          );
+          if (!n) throw new Error('Unexpected end of retained log');
+          for (let pos = 0; pos < n; ) {
+            const written = writeSync(fds[stream], buf, pos, n - pos, offset + pos);
+            if (!written) throw new Error('No progress writing snapshot');
+            pos += written;
+            j.exported[stream] += written;
+            this.diskBytes += written;
+          }
+        }
+      }
+      return files;
+    } finally {
+      for (const fd of Object.values(fds)) closeSync(fd);
+    }
   }
   output(owner, args) {
     const j = this.ownedJob(owner, args.jobId);
@@ -632,6 +770,8 @@ export class SshManager {
       host: j.c.target.host,
       status: j.status,
       connectionReused: j.reused,
+      commandBytes: j.commandBytes,
+      commandTransport: j.commandTransport,
       generation: j.generation,
       exitCode: j.exitCode ?? null,
       exitCodeSource:
@@ -679,45 +819,13 @@ export class SshManager {
       throw new Error('Invalid outputMode');
     result.nextCursor = {};
     result.output = {};
-    result.files = args.outputMode === 'file' ? {} : undefined;
     result.truncated = false;
     result.logLimitReached = false;
+    if (args.outputMode === 'file') result.files = this.exportLogs(j, from, available);
     for (const stream of streams) {
       let size;
       if (args.outputMode === 'file') {
         size = available[stream];
-        // One reusable export slot per job/stream, no caller-controlled paths.
-        const path = join(this.root, `${j.id}.export.${stream}`);
-        const fd = openSync(
-          path,
-          constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
-          0o600,
-        );
-        try {
-          chmodSync(path, 0o600);
-          const buf = Buffer.alloc(65536);
-          for (let offset = 0; offset < size; ) {
-            const n = readSync(
-              j[`${stream}Fd`],
-              buf,
-              0,
-              Math.min(buf.length, size - offset),
-              from[stream] + offset,
-            );
-            if (!n) throw new Error('Unexpected end of retained log');
-            writeSync(fd, buf, 0, n, offset);
-            offset += n;
-          }
-        } finally {
-          closeSync(fd);
-        }
-        result.files[stream] = {
-          path,
-          bytes: size,
-          fromByte: from[stream],
-          toByte: from[stream] + size,
-          snapshot: true,
-        };
         result[stream] = '';
       } else {
         const buf = Buffer.alloc(budgets[stream]);
@@ -736,6 +844,7 @@ export class SshManager {
         remainingRetainedBytes: remaining,
         retainedBytes: j[`${stream}Bytes`],
         droppedBytes: j[`${stream}Dropped`],
+        lossReason: j[`${stream}Loss`] ?? null,
         droppedFromByte: j[`${stream}Dropped`] ? j[`${stream}Bytes`] : null,
       };
       result.truncated ||= remaining > 0;

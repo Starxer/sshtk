@@ -1,6 +1,6 @@
 {
   "name": "sshtk",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Cross-platform stdio MCP server for persistent SSH connections and bounded background jobs",
   "private": true,
   "license": "MIT",
