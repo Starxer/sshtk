@@ -30,6 +30,8 @@
     "sshtk": "src/server.js"
   },
   "files": [
+    "src/compact.js",
+    "src/owners.js",
     "src/config.js",
     "src/host-memory.js",
     "src/manager.js",

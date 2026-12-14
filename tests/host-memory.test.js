@@ -32,11 +32,14 @@ function setup(t) {
     const client = new Client({ name: 'host-memory-test', version: '1' });
     clients.add(client);
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, '--config', file], stderr: 'pipe' }));
-    async function call(args, error = false) {
+    async function request(args, error = false) {
       const result = await client.callTool({ name: 'ssh_connections', arguments: { description: '核对工作环境', ...args } });
       assert.equal(!!result.isError, error, JSON.stringify(result.structuredContent));
       return result.structuredContent;
     }
+    const { ownerId } = await request({ action: 'open' });
+    assert.match(ownerId, /^own_[A-Za-z0-9_-]{8}$/);
+    const call = (args, error) => request({ ownerId, ...args }, error);
     return { file, call, close: () => client.close() };
   }
   return { config, notesDir, start, original };

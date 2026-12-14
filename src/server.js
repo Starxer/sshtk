@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { localConfig, notesDirectory } from './config.js';
-import { randomUUID } from 'node:crypto';
+import { compactResult } from './compact.js';
 import Ajv from 'ajv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -47,7 +47,6 @@ async function main() {
     maxBufferSize: 8 * 1024 * 1024,
   });
   const manager = new SshManager(config);
-  const owner = `mcp-${randomUUID()}`; // A private owner for this single-client process.
   const ajv = new Ajv({ ownProperties: true });
   let closing = false;
 
@@ -90,12 +89,14 @@ async function main() {
         throw new McpError(ErrorCode.InvalidParams, ajv.errorsText(tool.validate.errors));
       try {
         if (closing) throw new Error('MCP server is closing');
-        const result = await tool.execute(owner, args, signal);
-        return { structuredContent: result, content: [{ type: 'text', text: JSON.stringify(result) }] };
+        const result = await tool.execute(args, signal);
+        const compact = compactResult(tool.name, result);
+        // A successful read or cancellation can describe a failed or uncertain job.
+        const isError = tool.name === 'ssh_exec' && ['failed', 'unknown'].includes(compact.status);
+        return { isError, structuredContent: compact, content: [{ type: 'text', text: JSON.stringify(compact) }] };
       } catch (error) {
-        const result = { message: error.message };
+        const result = { code: error.code ?? 'SSH_TOOL_ERROR', message: error.message };
         for (const key of [
-          'code',
           'quota',
           'executionMayHaveStarted',
           'retrySafe',

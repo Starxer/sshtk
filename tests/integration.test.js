@@ -483,9 +483,10 @@ test('timing, explicit and missing exit status, and no implicit set-e', async ()
   assert.equal(silent.outputComplete, true);
   const failed = await manager.exec('timing', { host: 'fixture', command: 'exit 7', waitMs: 2000 });
   assert.equal(failed.exitCode, 7);
-  assert.equal(failed.status, 'completed');
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.outputComplete, true);
   const explicit = await manager.exec('timing', { host: 'fixture', command: 'exit 255', waitMs: 2000 });
-  assert.equal(explicit.status, 'completed');
+  assert.equal(explicit.status, 'failed');
   assert.equal(explicit.exitCode, 255);
   assert.equal(explicit.exitCodeSource, 'remote-command');
   assert.equal(explicit.outputComplete, true);
@@ -663,11 +664,123 @@ test('bounded queue admits jobs in order and forced disconnect wakes all waiters
     await m.dispose();
   }
 });
+const entry = join(packageRoot, 'src/server.js');
+async function startMcp(t, configFile) {
+  const client = new Client({ name: 'sshtk-integration', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: configFile ? [entry, '--config', configFile] : [entry],
+    env: configFile ? { SSHTK_MCP_CONFIG: join(root, 'unused.json') } : { SSHTK_MCP_HOSTS: 'fixture,viajump', SSHTK_MCP_SSH_CONFIG: join(root, 'ssh_config') },
+    stderr: 'pipe',
+  });
+  let errors = '';
+  transport.stderr.on('data', (chunk) => {
+    errors += chunk;
+  });
+  t.after(() => client.close());
+  await client.connect(transport, { timeout: 3000 });
+  const request = (name, args) => client.callTool({
+    name, arguments: { description: '验证本地 SSH 工具调用', ...args },
+  }, undefined, { timeout: 5000 });
+  async function open() {
+    const view = await ok(request('ssh_connections', { action: 'open' }));
+    const { ownerId } = view;
+    assert.match(ownerId, /^own_[A-Za-z0-9_-]{8}$/);
+    return { ownerId, view, call: (name, args) => request(name, { ownerId, ...args }) };
+  }
+  return { client, pid: transport.pid, errors: () => errors, open, request, ...await open() };
+}
+
+async function ok(response) {
+  const result = await response;
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  assert.ok(!result.content[0].text.includes('"ownerSessionId":'));
+  return result.structuredContent;
+}
+
+test('MCP isolates owners sharing one stdio process and invalidates only the closed owner', async t => {
+  const a = await startMcp(t);
+  const { connectionId, jobId } = await ok(a.call('ssh_exec', { host: 'fixture', command: 'printf private' }));
+  const b = await a.open();
+  assert.notEqual(a.ownerId, b.ownerId);
+  assert.deepEqual(b.view.connections, []);
+  assert.deepEqual(b.view.jobs, []);
+  assert.equal(b.view.quota.used, 0);
+  const release = { jobIds: [jobId], confirmDiscard: true };
+  for (const [name, args] of [
+    ['ssh_connections', { action: 'list' }],
+    ['ssh_connections', { action: 'close' }],
+    ['ssh_exec', { connectionId, command: 'true' }],
+    ['ssh_job_output', { jobId }],
+    ['ssh_job_cancel', { jobId }],
+    ['ssh_job_release', release],
+  ]) {
+    // Schema violations may be rejected before the tool handler runs.
+    const missing = await a.request(name, args).catch(error => {
+      assert.equal(error.code, -32602);
+      assert.match(error.message, /ownerId/);
+      return null;
+    });
+    if (missing) assert.equal(missing.isError, true, name);
+    if (name !== 'ssh_connections') assert.equal((await b.call(name, args)).isError, true, name);
+  }
+  const denied = await b.call('ssh_connections', { action: 'disconnect', connectionId });
+  assert.equal(denied.isError, true);
+  assert.equal(denied.structuredContent.code, 'SSH_CONNECTION_NOT_FOUND');
+  const log = await b.call('ssh_job_output', { jobId });
+  assert.equal(log.structuredContent.code, 'SSH_JOB_NOT_FOUND');
+  assert.deepEqual(JSON.parse(log.content[0].text), log.structuredContent);
+  const other = await ok(b.call('ssh_exec', { host: 'fixture', command: 'printf other' }));
+  assert.notEqual(other.connectionId, connectionId);
+  const list = { action: 'list' };
+  const view = await ok(a.call('ssh_connections', list));
+  assert.deepEqual(view.jobs.map(j => j.jobId), [jobId]);
+  assert.deepEqual(view.connections.map(c => c.connectionId), [connectionId]);
+  assert.equal((await a.call('ssh_connections', { action: 'close' })).isError, true);
+  assert.equal((await ok(a.call('ssh_job_output', { jobId }))).stdout, 'private');
+  await ok(a.call('ssh_job_release', release));
+  await ok(a.call('ssh_connections', { action: 'close' }));
+  assert.equal((await a.call('ssh_connections', list)).isError, true);
+  assert.equal((await ok(b.call('ssh_job_output', { jobId: other.jobId }))).stdout, 'other');
+  const reused = await ok(b.call('ssh_exec', { connectionId: other.connectionId, command: 'true' }));
+  assert.equal(reused.connectionReused, true);
+  const failure = await b.call('ssh_exec', { host: 'fixture', command: 'exit 7' });
+  assert.equal(failure.isError, true);
+  const failed = failure.structuredContent;
+  assert.deepEqual(JSON.parse(failure.content[0].text), failed);
+  const page = await ok(b.call('ssh_job_output', { jobId: failed.jobId }));
+  const history = await ok(b.call('ssh_connections', list));
+  for (const result of [failed, page, history.jobs.find(j => j.jobId === failed.jobId)]) {
+    assert.equal(result.status, 'failed');
+    assert.equal(result.exitCode, 7);
+  }
+  assert.equal(page.outputComplete, true);
+  assert.equal(history.quota.failed, 1);
+  assert.equal(history.quota.completed, 2);
+});
+
+test('MCP flags uncertain execution, not successful job reads or cancellation', async t => {
+  const a = await startMcp(t);
+  const result = await a.call('ssh_exec', { host: 'fixture', command: 'fixture-close-without-exit' });
+  assert.equal(result.isError, true);
+  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  const { jobId, status, retrySafe } = result.structuredContent;
+  assert.equal(status, 'unknown');
+  assert.equal(retrySafe, false);
+  const read = await ok(a.call('ssh_job_output', { jobId }));
+  assert.equal(read.status, 'unknown');
+  const background = await ok(a.call('ssh_exec', { host: 'fixture', command: 'sleep 2', waitMs: 0 }));
+  assert.equal(background.status, 'running');
+  const cancelled = await ok(a.call('ssh_job_cancel', { jobId: background.jobId }));
+  assert.equal(cancelled.status, 'unknown');
+  assert.equal(cancelled.retrySafe, false);
+});
+
 test(
   'MCP stdio lists tools, reuses an SSH connection, isolates processes and cleans up on EOF',
   { timeout: 20000 },
-  async () => {
-    const entry = join(packageRoot, 'src/server.js');
+  async (t) => {
     for (const flag of ['--version', '--help']) {
       const cli = spawnSync(process.execPath, [entry, flag], { encoding: 'utf8', timeout: 3000 });
       assert.equal(cli.status, 0);
@@ -681,38 +794,8 @@ test(
     assert.equal(noAllowlist.status, 1, noAllowlist.error?.message);
     assert.equal(noAllowlist.stdout, '');
     assert.match(noAllowlist.stderr, /Set SSHTK_MCP_HOSTS/);
-    const clients = [];
-    const start = async (configFile) => {
-      const client = new Client({ name: 'sshtk-integration', version: '1.0.0' });
-      const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: configFile ? [entry, '--config', configFile] : [entry],
-        env: configFile ? { SSHTK_MCP_CONFIG: join(root, 'unused.json') } : { SSHTK_MCP_HOSTS: 'fixture,viajump', SSHTK_MCP_SSH_CONFIG: join(root, 'ssh_config') },
-        stderr: 'pipe',
-      });
-      let errors = '';
-      transport.stderr.on('data', (chunk) => {
-        errors += chunk;
-      });
-      clients.push(client);
-      await client.connect(transport, { timeout: 3000 });
-      return {
-        client,
-        pid: transport.pid,
-        errors: () => errors,
-        call: (name, args) =>
-          client.callTool({ name, arguments: { description: '验证本地 SSH 工具调用', ...args } }, undefined, {
-            timeout: 5000,
-          }),
-      };
-    };
-    const ok = async (response) => {
-      const result = await response;
-      assert.ok(!result.isError, JSON.stringify(result));
-      assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
-      return result.structuredContent;
-    };
-    try {
+    const start = (config) => startMcp(t, config);
+    {
       const a = await start();
       const { tools } = await a.client.listTools();
       assert.deepEqual(
@@ -725,7 +808,7 @@ test(
         'viajump',
       ]);
       await assert.rejects(
-        a.client.callTool({ name: 'ssh_connections', arguments: { action: 'list' } }),
+        a.client.callTool({ name: 'ssh_connections', arguments: { action: 'list', ownerId: a.ownerId } }),
         /description/,
       );
       await assert.rejects(
@@ -750,6 +833,16 @@ test(
       const next = await ok(
         a.call('ssh_exec', { connectionId: first.connectionId, command: 'printf second', waitMs: 2000 }),
       );
+      assert.match(first.connectionId, /^conn_[A-Za-z0-9_-]{8}$/);
+      assert.match(first.jobId, /^sshjob_[A-Za-z0-9_-]{8}$/);
+      for (const job of [first, next, await ok(a.call('ssh_job_output', { jobId: first.jobId }))]) {
+        assert.equal(job.status, 'completed');
+        assert.equal(job.exitCode, 0);
+        assert.equal(job.outputComplete, true);
+        assert.ok(Number.isFinite(job.durationMs) && job.durationMs >= 0);
+        for (const key of ['quota', 'timing', 'output', 'stderr', 'nextCursor', 'hasMoreOutput'])
+          assert.ok(!Object.hasOwn(job, key), key);
+      }
       assert.equal(first.stdout, 'first');
       assert.equal(next.stdout, 'second');
       assert.equal(next.connectionReused, true);
@@ -787,8 +880,7 @@ test(
         a.call('ssh_exec', { connectionId, queueTimeoutMs: 3000, command: 'printf queued' }),
       );
       assert.equal(queued.stdout, 'queued');
-      assert.ok(queued.timing.channelQueueMs > 0);
-      assert.equal(queued.quota.reserved, 0);
+      assert.equal((await ok(a.call('ssh_connections', { action: 'list' }))).quota.reserved, 0);
       assert.equal(active.length, 4);
       const saved = await ok(a.call('ssh_job_output', { jobId: next.jobId, outputMode: 'file' }));
       assert.equal(readFileSync(saved.files.stdout.path, 'utf8'), 'second');
@@ -799,7 +891,7 @@ test(
         maxChannelsPerConnection: 2, maxCommandBytes: 524288, maxTotalLogBytes: 2048,
       }));
       const b = await start(file);
-      const configured = await ok(b.call('ssh_connections', { action: 'list' }));
+      const configured = b.view;
       assert.deepEqual(configured.hosts, ['fixture']);
       assert.equal(configured.quota.limit, 3);
       assert.equal(configured.limits.maxChannelsPerConnection, 2);
@@ -833,16 +925,15 @@ test(
       assert.equal(exact.commandBytes, 524288);
       assert.equal(exact.commandTransport, 'stdin');
       assert.equal(exact.stdout, 'ok', exact.stderr);
-      assert.equal(exact.quota.usedLogBytes, 2);
-      assert.equal(exact.quota.maxTotalLogBytes, 2048);
+      const { quota } = await ok(b.call('ssh_connections', { action: 'list' }));
+      assert.equal(quota.usedLogBytes, 2);
+      assert.equal(quota.maxTotalLogBytes, 2048);
       const full = await ok(b.call('ssh_exec', { host: 'fixture', command: 'printf %03000d 0' }));
       assert.equal(full.output.stdout.lossReason, 'total-limit');
       assert.equal(full.output.stdout.droppedBytes, 954);
       const refused = await b.call('ssh_job_output', { jobId: full.jobId, outputMode: 'file' });
       assert.equal(refused.structuredContent.code, 'SSH_LOG_QUOTA');
       assert.equal(refused.structuredContent.requiredBytes, 2046);
-    } finally {
-      await Promise.all(clients.map((client) => client.close()));
     }
   },
 );

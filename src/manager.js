@@ -11,18 +11,19 @@ import {
 import { performance } from 'node:perf_hooks';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve, dirname } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { Owners, uniqueId } from './owners.js';
 import { discoverAliases } from './ssh-config.js';
 import { limits } from './config.js';
 import { connectSSH } from './ssh.js';
 
 export { discoverAliases };
 
-const id = (prefix) => `${prefix}_${randomUUID().replaceAll('-', '').slice(0, 16)}`;
+const failure = (code, message, options) => Object.assign(new Error(message, options), { code });
+
 export function integer(value, fallback, min, max, name) {
   const n = value ?? fallback;
   if (!Number.isInteger(n) || n < min || n > max)
-    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+    throw failure('SSH_INVALID_ARGUMENT', `${name} must be an integer between ${min} and ${max}`);
   return n;
 }
 function text(value, name, pattern) {
@@ -58,7 +59,7 @@ export function prepareCommand(args, maxCommandBytes = limits({}).maxCommandByte
     args.command.includes('\0') ||
     !args.command.isWellFormed()
   )
-    throw new Error('Invalid command: expected non-empty Unicode text without NUL');
+    throw failure('SSH_INVALID_ARGUMENT', 'Invalid command: expected non-empty Unicode text without NUL');
   const commandBytes = Buffer.byteLength(args.command);
   if (commandBytes > maxCommandBytes) {
     throw Object.assign(
@@ -193,15 +194,16 @@ export class SshManager {
     this.closedSessions = new Set();
     this.closed = false;
     this.reservations = new Map();
+    this.owners = new Owners(this);
   }
   assertOwner(owner) {
     if (!owner || this.closed || this.disposing || this.closedSessions.has(owner))
       throw new Error('MCP session is closed');
   }
   target({ host }) {
-    if (!this.config.allowed?.has(host)) throw new Error('SSH alias not allowed by this MCP server');
+    if (!this.config.allowed?.has(host)) throw failure('SSH_HOST_NOT_ALLOWED', 'SSH alias not allowed by this MCP server');
     if (!discoverAliases(this.sshConfigPath).includes(host))
-      throw new Error('SSH alias no longer configured');
+      throw failure('SSH_HOST_NOT_CONFIGURED', 'SSH alias no longer configured');
     return { host };
   }
   view(c) {
@@ -226,12 +228,12 @@ export class SshManager {
     this.assertOwner(owner);
     const c = this.connections.get(connectionId);
     if (!c || c.owner !== owner || c.status === 'closed')
-      throw new Error('Connection not found in this Session');
+      throw failure('SSH_CONNECTION_NOT_FOUND', 'Connection not found in this Session');
     return c;
   }
   annotateConnection(owner, connectionId, note) {
     const c = this.owned(owner, connectionId);
-    if (c.closing) throw new Error('Connection is closing');
+    if (c.closing) throw failure('SSH_CONNECTION_BUSY', 'Connection is closing');
     c.note = note || undefined;
     return this.view(c);
   }
@@ -241,7 +243,7 @@ export class SshManager {
     const started = performance.now();
     let c;
     if ((args.host !== undefined) === (args.connectionId !== undefined))
-      throw new Error('Specify exactly one of host and connectionId');
+      throw failure('SSH_INVALID_ARGUMENT', 'Specify exactly one of host and connectionId');
     if (args.connectionId !== undefined) {
       c = this.owned(owner, args.connectionId);
     } else {
@@ -252,9 +254,10 @@ export class SshManager {
       );
       if (!c) {
         if ([...this.connections.values()].filter((v) => v.status !== 'closed').length >= this.maxConnections)
-          throw new Error('Connection pool full; disconnect an idle connection');
+          throw failure('SSH_CONNECTION_LIMIT', 'Connection pool full; disconnect an idle connection');
         c = {
-          id: id('conn'),
+          id: uniqueId('conn', (key) => this.connections.has(key) ||
+            [...this.jobs.values()].some((job) => job.c.id === key)),
           owner,
           key,
           target,
@@ -268,7 +271,7 @@ export class SshManager {
         this.connections.set(c.id, c);
       }
     }
-    if (c.closing || c.reconnecting) throw new Error('Connection is closing or reconnecting');
+    if (c.closing || c.reconnecting) throw failure('SSH_CONNECTION_BUSY', 'Connection is closing or reconnecting');
     const previousGeneration = c.status === 'ready' ? c.generation : null;
     if (!c.connecting) {
       c.connecting = this.ensureReady(c).finally(() => {
@@ -278,7 +281,7 @@ export class SshManager {
     await waitForConnection(c.connecting, signal);
     this.assertOwner(owner);
     signal?.throwIfAborted();
-    if (c.closing || c.status !== 'ready') throw new Error('Connection is not ready');
+    if (c.closing || c.status !== 'ready') throw failure('SSH_CONNECTION_NOT_READY', 'Connection is not ready');
     return { c, reused: previousGeneration === c.generation, connectionMs: performance.now() - started };
   }
   async reconnect(owner, connectionId, signal) {
@@ -286,7 +289,7 @@ export class SshManager {
     signal?.throwIfAborted();
     this.target(c.target);
     if (c.active || c.queue.length || c.connecting || c.closing || c.reconnecting) {
-      throw new Error('Connection busy; finish or cancel pending work before reconnecting');
+      throw failure('SSH_CONNECTION_BUSY', 'Connection busy; finish or cancel pending work before reconnecting');
     }
     c.reconnecting = true;
     try {
@@ -302,7 +305,7 @@ export class SshManager {
   async ensureReady(c) {
     if (c.status === 'ready') return;
     if (c.active || c.queue.length)
-      throw new Error('Connection lost with pending jobs; inspect their outcomes before reconnecting');
+      throw failure('SSH_CONNECTION_BUSY', 'Connection lost with pending jobs; inspect their outcomes before reconnecting');
     this.target(c.target);
     if (this.closed || this.disposing || this.closedSessions.has(c.owner) || c.closing)
       throw new Error('Connection disposed');
@@ -344,7 +347,7 @@ export class SshManager {
       c.status = 'ready';
     } catch (error) {
       if (!c.closing) c.status = 'broken';
-      throw new Error('SSH connection failed: ' + error.message, { cause: error });
+      throw failure('SSH_CONNECTION_FAILED', 'SSH connection failed: ' + error.message, { cause: error });
     } finally {
       c.connectAbort = null;
     }
@@ -358,7 +361,11 @@ export class SshManager {
   quota(owner) {
     const jobs = [...this.jobs.values()].filter((j) => j.owner === owner);
     const reserved = this.reservations.get(owner) ?? 0;
-    const remaining = Math.max(0, this.maxJobs - jobs.length - reserved);
+    // Only capacity remaining is process-wide. Usage and job detail are local.
+    const pending = [...this.reservations.values()].reduce((sum, n) => sum + n, 0);
+    const remaining = Math.max(0, this.maxJobs - this.jobs.size - pending);
+    const exportedLogBytes = jobs.reduce((sum, j) => sum + j.exported.stdout + j.exported.stderr, 0);
+    const retainedLogBytes = jobs.reduce((sum, j) => sum + j.stdoutBytes + j.stderrBytes, 0);
     const low = remaining < this.maxJobs * 0.2;
     return {
       limit: this.maxJobs,
@@ -369,13 +376,14 @@ export class SshManager {
       warning: low ? 'Low job quota: save needed output, then use ssh_job_release on finished jobs.' : null,
       running: jobs.filter((j) => j.status === 'running').length,
       completed: jobs.filter((j) => j.status === 'completed').length,
+      failed: jobs.filter((j) => j.status === 'failed').length,
       unknown: jobs.filter((j) => j.status === 'unknown').length,
       releasable: jobs.filter((j) => j.status !== 'running' && !j.readers && !j.foregroundPending).length,
       maxTotalLogBytes: this.totalCap,
-      usedLogBytes: this.diskBytes,
+      usedLogBytes: exportedLogBytes + retainedLogBytes,
       remainingLogBytes: this.totalCap - this.diskBytes,
-      exportedLogBytes: jobs.reduce((sum, j) => sum + j.exported.stdout + j.exported.stderr, 0),
-      retainedLogBytes: jobs.reduce((n, j) => n + j.stdoutBytes + j.stderrBytes, 0),
+      exportedLogBytes,
+      retainedLogBytes,
     };
   }
   reserveJob(owner) {
@@ -416,7 +424,7 @@ export class SshManager {
     // validation and cleanup: concurrent tool calls cannot race FD ownership.
     for (const j of jobs)
       if (j.status === 'running' || j.readers || j.foregroundPending)
-        throw new Error(`Job ${j.id} is running or being collected; release refused`);
+        throw failure('SSH_JOB_BUSY', `Job ${j.id} is running or being collected; release refused`);
     const released = [];
     for (const j of jobs) {
       this.cleanupJob(j);
@@ -463,6 +471,7 @@ export class SshManager {
           ...j.summary,
           generation: j.generation,
           status: j.status,
+          ...(j.status === 'failed' ? { exitCode: j.exitCode } : {}),
           retainedBytes: { stdout: j.stdoutBytes, stderr: j.stderrBytes },
           lastDeliveredCursor: { ...j.delivered },
           hasUnreadOutput: j.delivered.stdout < j.stdoutBytes || j.delivered.stderr < j.stderrBytes,
@@ -472,9 +481,9 @@ export class SshManager {
   }
   async disconnect(owner, connectionId, force = false) {
     const c = this.owned(owner, connectionId);
-    if (c.reconnecting || c.closing) throw new Error('Connection is closing or reconnecting');
+    if (c.reconnecting || c.closing) throw failure('SSH_CONNECTION_BUSY', 'Connection is closing or reconnecting');
     if ((c.active || c.queue.length) && !force)
-      throw new Error('Connection has active jobs; cancel them first or use force');
+      throw failure('SSH_CONNECTION_BUSY', 'Connection has active jobs; cancel them first or use force');
     return this.closeConnection(c);
   }
   closeConnection(c) {
@@ -492,6 +501,7 @@ export class SshManager {
     await Promise.all([...this.jobs.values()].filter((j) => j.c === c).map((j) => j.done));
     c.status = 'closed';
     c.note = undefined;
+    this.connections.delete(c.id);
     return this.view(c);
   }
   async exec(owner, args, signal) {
@@ -537,7 +547,7 @@ export class SshManager {
         while (true) {
           this.assertOwner(owner);
           signal?.throwIfAborted();
-          if (c.closing || c.status !== 'ready') throw new Error('Connection no longer ready');
+          if (c.closing || c.status !== 'ready') throw failure('SSH_CONNECTION_NOT_READY', 'Connection no longer ready');
           const remaining = deadline - performance.now();
           if (remaining <= 0) {
             const reason = queueTimeoutMs ? 'Channel queue timed out' : 'All SSH channels are busy';
@@ -569,12 +579,12 @@ export class SshManager {
     }
     signal?.throwIfAborted();
     this.assertOwner(owner);
-    if (c.status !== 'ready' || c.closing) throw new Error('Connection is not ready');
+    if (c.status !== 'ready' || c.closing) throw failure('SSH_CONNECTION_NOT_READY', 'Connection is not ready');
     // Reservation remains counted through connection/queue waits and converts
     // synchronously into a retained job below.
-    if (this.quota(owner).used >= this.maxJobs) throw new Error('Job reservation invariant violated');
+    if (this.jobs.size >= this.maxJobs) throw new Error('Job reservation invariant violated');
     const j = {
-      id: id('sshjob'),
+      id: uniqueId('sshjob', (key) => this.jobs.has(key)),
       owner,
       c,
       summary: jobDescription(args.description),
@@ -634,7 +644,8 @@ export class SshManager {
         c.queue[0]?.wake?.();
         j.exitCode = Number.isInteger(code) ? code : null;
         j.error = error ?? null;
-        j.status = j.cancelReason || j.error || j.exitCode === null ? 'unknown' : 'completed';
+        j.status = j.cancelReason || j.error || j.exitCode === null ? 'unknown'
+          : j.exitCode === 0 ? 'completed' : 'failed';
         j.durationMs = performance.now() - j.started;
         if (j.cancelAt !== undefined) j.channelCloseAfterCancelMs = performance.now() - j.cancelAt;
         j.channel = null;
@@ -718,7 +729,7 @@ export class SshManager {
   ownedJob(owner, jobId) {
     this.assertOwner(owner);
     const j = this.jobs.get(jobId);
-    if (!j || j.owner !== owner) throw new Error('Job not found in this Session');
+    if (!j || j.owner !== owner) throw failure('SSH_JOB_NOT_FOUND', 'Job not found in this Session');
     return j;
   }
   exportLogs(j, from, available) {
@@ -876,7 +887,7 @@ export class SshManager {
     }
     result.hasMoreOutput = result.truncated;
     result.retainedOutputComplete = j.status !== 'running' && !result.hasMoreOutput;
-    result.outputComplete = j.status === 'completed' && !result.hasMoreOutput && !result.logLimitReached;
+    result.outputComplete = ['completed', 'failed'].includes(j.status) && !result.hasMoreOutput && !result.logLimitReached;
     result.outputMayGrow = j.status === 'running';
     result.quota = this.quota(owner);
     return result;
@@ -929,9 +940,10 @@ export class SshManager {
   }
   async dispose() {
     if (this.closed) return;
-    const pending = [...new Set([...this.connections.values()].map((c) => c.owner))].map((owner) =>
-      this.disposeSession(owner),
-    );
+    this.owners.dispose();
+    // A disconnected connection can still have retained job logs.
+    const owners = new Set([...this.connections.values(), ...this.jobs.values()].map((v) => v.owner));
+    const pending = [...owners].map((owner) => this.disposeSession(owner));
     this.disposing = true;
     try {
       await Promise.all(pending);
