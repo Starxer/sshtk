@@ -4,18 +4,32 @@ A local **stdio MCP server** that reuses SSH connections through the Node.js `ss
 
 ## Install
 
-Use Node.js 22+ on Windows, Linux or macOS. The MCP host needs no system SSH executable, control socket or WSL. Remote commands still require a POSIX-compatible `sh` on the destination. From a trusted checkout:
+Use Node.js 22+ on Windows, Linux or macOS. The MCP host needs no system SSH executable, control socket or WSL. Remote commands require a POSIX-compatible `sh` on the destination.
+
+### From npm
+
+For a published version, install the CLI once and verify it outside your MCP session:
 
 ```sh
-npm ci --ignore-scripts
-npm test                   # optional; see test requirements below
-npm pack --ignore-scripts
-npm install -g --ignore-scripts ./sshtk-0.6.1.tgz
+npm install -g --ignore-scripts sshtk@0.6.1
 sshtk --version
 sshtk --help
 ```
 
-For a source checkout, run `npm ci --ignore-scripts` and configure the MCP client with `"command": "node"` and `"args": ["D:/projects/sshtk/src/server.js"]`, substituting the absolute script path on your machine. In Windows PowerShell you can use `npm.cmd`. The source is available under the [MIT License](LICENSE). The npm package is marked `private` to prevent accidental registry publication; install it from this repository. Run `sshtk` directly, not via `npm start`: stdout is reserved for MCP messages. Use `sshtk --help` outside the MCP session.
+Alternatively, to run a pinned version without a global install, use `"command": "npx"` and `"args": ["--yes", "--ignore-scripts", "sshtk@0.6.1"]` in the client example below. The first launch may need network access. In Windows PowerShell you can use `npm.cmd` and `npx.cmd`.
+
+### From source
+
+For an unpublished version or a local build, use a trusted checkout of [Starxer/sshtk](https://github.com/Starxer/sshtk):
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm pack --ignore-scripts
+npm install -g --ignore-scripts ./sshtk-0.6.1.tgz
+```
+
+To run directly after `npm ci`, use `"command": "node"` and `"args": ["D:/projects/sshtk/src/server.js"]`, substituting the absolute script path on your machine. Do not use `npm start` for MCP: stdout is reserved for protocol messages. See the [MIT License](https://github.com/Starxer/sshtk/blob/main/LICENSE).
 
 ## Connect a client
 
