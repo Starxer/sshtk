@@ -71,3 +71,63 @@ jobs:
       - name: Publish verified tarball via npm trusted publishing (OIDC)
         run: |
           npm publish "./starxer-sshtk-$VERSION.tgz" --ignore-scripts --access public --tag latest --provenance --registry=https://registry.npmjs.org/
+
+  github-package:
+    name: Publish GitHub Package
+    needs: publish
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-github-package.yml
+    with:
+      version: ${{ inputs.version }}
+
+  github-release:
+    name: Publish GitHub Release
+    needs: publish
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create the tag and release for the published commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          tag="v$VERSION"
+          ref="refs/tags/$tag"
+          existing_ref=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$tag" \
+            --jq ".[] | select(.ref == \"$ref\") | .ref")
+          if [[ -z "$existing_ref" ]]; then
+            gh api "repos/$GH_REPO/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent
+          fi
+
+          tag_commit=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::$tag points to $tag_commit, expected $GITHUB_SHA"
+            exit 1
+          fi
+
+          release=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq ".[] | select(.tag_name == \"$tag\") | if .draft or .prerelease then \"draft-or-prerelease\" else .html_url end")
+          if [[ "$release" == *draft-or-prerelease* ]]; then
+            echo "::error::A draft or prerelease already exists for $tag"
+            exit 1
+          fi
+          if [[ -n "$release" ]]; then
+            echo "GitHub Release already published at $release"
+            exit 0
+          fi
+
+          # A retry for an older version must not replace a newer Latest release.
+          latest_version=$(npm view @starxer/sshtk@latest version --registry=https://registry.npmjs.org/ --fetch-retries=2)
+          latest=false
+          if [[ "$latest_version" == "$VERSION" ]]; then
+            latest=true
+          fi
+          gh release create "$tag" --repo "$GH_REPO" --verify-tag --latest="$latest" \
+            --title "sshtk $tag" --generate-notes \
+            --notes "[Install @starxer/sshtk@$VERSION from npm](https://www.npmjs.com/package/@starxer/sshtk/v/$VERSION)."

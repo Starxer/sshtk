@@ -1,0 +1,78 @@
+name: Publish sshtk to GitHub Packages
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact stable version already published to npm (without v)'
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: sshtk-github-packages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Starxer/sshtk' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Mirror the published npm tarball to GitHub Packages
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/sshtk-github-packages.npmrc
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::Expected a stable npm version without a v prefix'
+            exit 1
+          fi
+
+          package='@starxer/sshtk'
+          spec="$package@$VERSION"
+          npm_registry='https://registry.npmjs.org/'
+          github_registry='https://npm.pkg.github.com/'
+          directory=$(mktemp -d "$RUNNER_TEMP/sshtk-package.XXXXXX")
+          mkdir "$directory/npm" "$directory/github"
+          archive="starxer-sshtk-$VERSION.tgz"
+          npm pack "$spec" --registry="$npm_registry" --ignore-scripts \
+            --cache="$directory/npm-cache" --pack-destination="$directory/npm"
+
+          # Give only the GitHub registry access to the workflow token.
+          printf '%s\n' '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          if ! npm view "$spec" version --json --registry="$github_registry" > "$directory/github-version.json"; then
+            # Only a missing package or version should proceed to publication.
+            node -e 'const fs = require("node:fs"); const assert = require("node:assert/strict"); assert.equal(JSON.parse(fs.readFileSync(process.argv[1])).error?.code, "E404");' \
+              "$directory/github-version.json"
+            latest=$(npm view "$package@latest" version --registry="$npm_registry")
+            tag=backfill
+            if [[ "$latest" == "$VERSION" ]]; then
+              tag=latest
+            fi
+            # Leave visibility to GitHub Packages instead of inheriting npm's public access.
+            npm publish "$directory/npm/$archive" --registry="$github_registry" \
+              --access=null --tag "$tag" --ignore-scripts
+          fi
+
+          npm pack "$spec" --registry="$github_registry" --ignore-scripts --prefer-online \
+            --cache="$directory/github-cache" --pack-destination="$directory/github"
+          if ! cmp -s "$directory/npm/$archive" "$directory/github/$archive"; then
+            echo "::error::The GitHub Packages archive for $spec differs from the npm archive"
+            exit 1
+          fi
+          echo "Verified $spec on GitHub Packages"
